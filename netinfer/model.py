@@ -156,6 +156,9 @@ def layer(x, residual, w: Layer, s: State, b: Batch, i: int, sp=None):
     if residual is None:
         q, scale = npu.npu_dynamic_quant(npu.npu_rms_norm(x, w.before)[0])
         x, residual = column(q, scale, w.project, sp), x
+    elif isinstance(w.attention, Delta):
+        h, _, residual = npu.npu_add_rms_norm(x, residual, w.before)
+        x = column(*npu.npu_dynamic_quant(h), w.project, sp)
     else:
         x, residual = project(x, residual, w.before, w.project, sp)
     if isinstance(w.attention, Delta):
@@ -215,7 +218,7 @@ def half_batches(s, batch):
     return Batch(s, Step(True, tuple(a))), Batch(s, Step(True, tuple(b)))
 
 
-def schedule_exchange(s, out, residual, weight, last=False):
+def schedule_exchange(s, out, residual, weight, last=False, split=False):
     comm = s.transfer
     # Allocate the return buffers on their consuming stream. Retain the source
     # until this stream waits for the transfer, rather than accumulating deferred frees.
@@ -234,6 +237,9 @@ def schedule_exchange(s, out, residual, weight, last=False):
             if residual is None:
                 residual = local
                 q, sc = npu.npu_dynamic_quant(npu.npu_rms_norm(local, weight)[0])
+            elif split:
+                h, _, residual = npu.npu_add_rms_norm(local, residual, weight)
+                q, sc = npu.npu_dynamic_quant(h)
             else:
                 q, _, residual, sc, _ = npu.npu_add_rms_norm_dynamic_quant(
                     local, residual, weight, output_mask=[True, False])
@@ -273,11 +279,12 @@ def pipeline(s, batch):
             items[j] = schedule_exchange(s, out, residual, w.after)
         last = i + 1 == len(layers)
         gamma = s.weights.norm if last else layers[i + 1].before
+        split = not last and isinstance(layers[i+1].attention, Delta)
         for j in range(2):
             quant, residual = wait_exchange(items[j])
             x = matmul(*quant, w.gate_up)
             out = linear(npu.npu_swiglu(x), w.down)
-            items[j] = schedule_exchange(s, out, residual, gamma, last)
+            items[j] = schedule_exchange(s, out, residual, gamma, last, split)
     return torch.cat([wait_exchange(item)[0][0] for item in items])
 
 
