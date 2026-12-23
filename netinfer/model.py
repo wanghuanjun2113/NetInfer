@@ -273,6 +273,7 @@ def pipeline(s, batch):
     """Data flow per half: TP GEMM -> RS -> local residual/quant -> AG -> next TP GEMM."""
     halves = batch.halves or half_batches(s, batch)
     layers = s.weights.layers
+    mm = s.prefill_mm or matmul
     items = []
     for half in halves:
         ids = half.ids - s.rank * SHARD
@@ -286,13 +287,13 @@ def pipeline(s, batch):
         for j, b in enumerate(halves):
             quant, residual = wait_exchange(items[j])
             items[j] = None
-            x = matmul(*quant, w.project)
+            x = mm(*quant, w.project)
             del quant
             if isinstance(w.attention, Delta):
                 x = delta(x, w.attention, s, b, i - i // 4)
             else:
                 x = full(x, w.attention, s, b, i // 4)
-            out = linear(x, w.output)
+            out = mm(*npu.npu_dynamic_quant(x), w.output)
             items[j] = schedule_exchange(s, out, residual, w.after)
             del out, x
         last = i + 1 == len(layers)
@@ -301,9 +302,9 @@ def pipeline(s, batch):
         for j in range(2):
             quant, residual = wait_exchange(items[j])
             items[j] = None
-            x = matmul(*quant, w.gate_up)
+            x = mm(*quant, w.gate_up)
             del quant
-            out = linear(npu.npu_swiglu(x), w.down)
+            out = mm(*npu.npu_dynamic_quant(npu.npu_swiglu(x)), w.down)
             items[j] = schedule_exchange(s, out, residual, gamma, last, split)
             del out, x
     return torch.cat([wait_exchange(item)[0][0] for item in items])

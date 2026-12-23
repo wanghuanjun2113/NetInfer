@@ -14,6 +14,7 @@ class State:
     def __init__(self, rank: int, weights: Weights, pages: int, drafts: int):
         self.rank, self.weights, self.width = rank, weights, 1 + drafts
         self.prefill_group = None
+        self.prefill_mm = None
         n = SLOTS + 1  # Slot zero is reserved by the convolution operator.
         self.table = torch.full((n, TABLE_WIDTH), pages, device="npu", dtype=torch.int32)
         self.scratch = torch.arange(pages, pages + n, device="npu", dtype=torch.int32)

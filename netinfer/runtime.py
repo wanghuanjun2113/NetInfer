@@ -85,6 +85,7 @@ def worker(rank, port, config, channel):
         dist.init_process_group("hccl", init_method=f"tcp://127.0.0.1:{port}", rank=rank,
                                 world_size=TP, timeout=timedelta(seconds=180))
         from .graph import Runner
+        from .native import prefill_backend
         from .state import State
         from .weights import load
 
@@ -95,6 +96,9 @@ def worker(rank, port, config, channel):
             torch.npu.empty_cache()
             print(f"rank={rank} device={device} weights={time.monotonic()-start:.2f}s", flush=True)
             state = State(rank, weights, config.pages, config.drafts)
+            state.prefill_mm = prefill_backend(weights)
+            if rank == 0:
+                print("prefill:", "CATLASS" if state.prefill_mm else "CANN", flush=True)
             # Run prefill transfers on a separate HOST-mode group, leaving the
             # default AIV group for small, latency-sensitive decode collectives.
             opts = torch_npu._C._distributed_c10d.ProcessGroupHCCL.Options()
