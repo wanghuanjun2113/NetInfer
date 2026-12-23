@@ -91,10 +91,26 @@ class TestScheduler(unittest.TestCase):
         self.assertEqual(s.schedule().rows[0].slot, 2)
         self.assertEqual(s.active[1].id, 12)
 
+    def test_full_context_fits_sixteen_slots(self):
+        s = Scheduler(TABLE_WIDTH * SLOTS, 8192, 6, adaptive=True)
+        for i in range(SLOTS):
+            s.submit(Request(i, [i] * 65536, 4096, ignore_eos=True))
+        seen = 0
+        while step := s.schedule():
+            if not seen:
+                self.assertEqual((len(s.pending), len(s.active), len(s.free)), (0, SLOTS, 0))
+            for row in step.rows:
+                emitted = len(row.ids) if step.prefill else step.width
+                self.assertLessEqual(row.start + emitted, TABLE_WIDTH * PAGE)
+            outputs = [[17] * (1 if step.prefill else step.width) for _ in step.rows]
+            seen += sum(len(tokens) for _, tokens, _ in s.commit(step, outputs))
+        self.assertEqual(seen, SLOTS * 4096)
+        self.assertEqual(sorted(s.free), list(range(TABLE_WIDTH * SLOTS)))
+
     def test_progress_and_exclusive_ownership(self):
         rng = random.Random(38)
-        for drafts in (0, 1):
-            s = Scheduler(52, 193, drafts)
+        for drafts in (0, 1, 6):
+            s = Scheduler(52, 193, drafts, adaptive=drafts == 6)
             requests = [Request(i, [i] * rng.randint(1, 898), rng.randint(1, 31)) for i in range(150)]
             for r in requests:
                 s.submit(r)
@@ -108,7 +124,7 @@ class TestScheduler(unittest.TestCase):
                     r = s.active[row.slot]
                     self.assertEqual(row.start, len(r.prompt) + len(r.generated) - 1 if r.generated else r.done)
                     self.assertLessEqual(row.start + len(row.ids) + drafts, len(r.pages) * PAGE)
-                    n = 1 if step.prefill else rng.randint(1, drafts + 1)
+                    n = 1 if step.prefill else rng.randint(1, step.width)
                     outputs.append([r.id] * n)
                 list(s.commit(step, outputs))
                 if s.active and rng.random() < 0.15:

@@ -6,6 +6,7 @@ import hashlib
 import inspect
 import linecache
 import multiprocessing as mp
+import pickle
 import socket
 import time
 import traceback
@@ -188,8 +189,9 @@ class Pool:
         return [output[c] for c in self.channels]
 
     def rpc(self, command, payload=None, timeout=180):
+        message = pickle.dumps((command, payload), protocol=5)
         for channel in self.channels:
-            channel.send((command, payload))
+            channel.send_bytes(message)
         return self._collect(timeout)
 
     def reload(self):

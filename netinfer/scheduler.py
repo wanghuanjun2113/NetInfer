@@ -3,6 +3,7 @@
 from collections import deque
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 from . import CONTEXT, EOS, MAX_NEW, PAGE, SLOTS, VOCAB
 
@@ -29,8 +30,7 @@ class Request:
             raise ValueError("invalid token ID")
 
 
-@dataclass(frozen=True, slots=True)
-class Row:
+class Row(NamedTuple):
     slot: int
     start: int
     ids: list[int]
@@ -39,8 +39,7 @@ class Row:
     accepted: int = 1
 
 
-@dataclass(frozen=True, slots=True)
-class Step:
+class Step(NamedTuple):
     prefill: bool
     rows: tuple[Row, ...]
     width: int = 0   # Seed + proposals. Zero selects the fixed capacity for probes.
