@@ -1,0 +1,84 @@
+"""Capture the decode step. FIA consumes host lengths, so refresh its tasks on every replay."""
+
+import torch
+import torch_npu as npu
+
+from .scheduler import Row, Step
+from .state import Batch, State, decode_input
+
+
+class DecodeGraph:
+    def __init__(self, state: State, forward, size, pool, stream, update_stream):
+        self.size = size
+        self.width = state.width
+        self.tasks = []
+        self.workspace = None
+        self.update_stream = update_stream
+        sample = Step(False, tuple(Row(j + 1, 0, [42]) for j in range(size)))
+        self.inputs = decode_input(sample, size).npu()
+        self.graph = torch.npu.NPUGraph()
+        self.signature = self.identity(state, forward)
+        with torch.npu.stream(stream):
+            forward(state, Batch(state, sample, self.inputs))
+        with torch.npu.graph(self.graph, stream=stream, pool=pool):
+            self.result = forward(state, Batch(state, sample, self.inputs, self))
+
+    @staticmethod
+    def identity(s, forward):
+        return (forward, s.weights.embedding.data_ptr(), s.kv[0].data_ptr(), s.table.data_ptr(),
+                s.ssm.data_ptr(), s.conv.data_ptr(), s.draft.data_ptr(), s.rope.data_ptr())
+
+    def attention(self, args):
+        q = args["query"]
+        if self.workspace is None:
+            self.workspace = npu._npu_fused_infer_attention_score_get_max_workspace(**args)
+        out = torch.empty_like(q)
+        args.update(workspace=self.workspace, out=[out, q.new_empty(1)])
+        stream = torch.npu.current_stream()
+        ready = torch.npu.ExternalEvent()
+        ready.wait(stream)
+        ready.reset(stream)
+        torch.npu.graph_task_group_begin(stream)
+        npu.npu_fused_infer_attention_score.out(**args)
+        self.tasks.append((torch.npu.graph_task_group_end(stream), ready, args))
+        return out
+
+    def replay(self, state, forward, step):
+        if self.identity(state, forward) != self.signature:
+            raise RuntimeError("resident model changed after graph capture")
+        self.inputs.copy_(decode_input(step, self.size), non_blocking=True)
+        lengths = [r.start + self.width for r in step.rows]
+        lengths.extend([self.width] * (self.size - len(lengths)))
+        self.graph.replay()
+        with torch.npu.stream(self.update_stream):
+            for handle, event, args in self.tasks:
+                args["actual_seq_lengths_kv"] = lengths
+                torch.npu.graph_task_update_begin(self.update_stream, handle)
+                npu.npu_fused_infer_attention_score.out(**args)
+                torch.npu.graph_task_update_end(self.update_stream)
+                event.record(self.update_stream)
+        return self.result[:len(step.rows)]
+
+
+class Runner:
+    def __init__(self, state, forward, graphs):
+        self.state, self.forward = state, forward
+        self.graphs = {}
+        if graphs:
+            stream, update = torch.npu.Stream(), torch.npu.Stream()
+            pool = torch.npu.graph_pool_handle()
+            torch.npu.synchronize()
+            for size in (16, 8, 4, 2, 1):
+                self.graphs[size] = DecodeGraph(state, forward, size, pool, stream, update)
+            torch.npu.synchronize()
+
+    def __call__(self, step):
+        s = self.state
+        if step.prefill:
+            s.admit(step)
+            return self.forward(s, Batch(s, step))
+        if self.graphs:
+            size = 1 << (len(step.rows) - 1).bit_length()
+            return self.graphs[size].replay(s, self.forward, step)
+        inputs = decode_input(step, len(step.rows)).npu()
+        return self.forward(s, Batch(s, step, inputs))

@@ -1,0 +1,95 @@
+import random
+import unittest
+
+from netinfer import EOS, PAGE, SLOTS, TABLE_WIDTH, VOCAB
+from netinfer.scheduler import Request, Scheduler
+
+
+class TestScheduler(unittest.TestCase):
+    def test_inputs(self):
+        for ids, limit in [([], 1), ([0] * 65537, 1), ([1], 0), ([1], 4097), ([VOCAB], 4),
+                           ([-1], 2), ([True], 2), ([1], 1.5)]:
+            with self.subTest(size=len(ids), limit=limit), self.assertRaises(ValueError):
+                Request(0, ids, limit)
+
+    def test_chunk_and_rollback(self):
+        s = Scheduler(5, chunk=3, drafts=1)
+        r = Request(1, [11, 12, 13, 14, 15], 6)
+        s.submit(r)
+        step = s.schedule()
+        self.assertEqual(step.rows[0].ids, [11, 12, 13])
+        self.assertEqual(step.rows[0].next_id, 14)
+        self.assertEqual(list(s.commit(step, [[101]])), [])
+        step = s.schedule()
+        self.assertEqual((step.rows[0].start, step.rows[0].pages), (3, ()))
+        self.assertEqual(list(s.commit(step, [[16]])), [(1, [16], None)])
+        for count, start, ids in [(1, 5, [17, 18]), (2, 7, [19]), (1, 8, [20, 21])]:
+            step = s.schedule()
+            row = step.rows[0]
+            self.assertEqual((row.start, row.accepted), (start, count))
+            self.assertEqual(row.ids, [r.generated[-1]])
+            list(s.commit(step, [ids]))
+        self.assertEqual(r.generated, list(range(16, 22)))
+        self.assertIsNone(s.schedule())
+        self.assertEqual(len(s.free), 5)
+
+    def test_length_eos_and_cancellation(self):
+        s = Scheduler(2, 4096, 1)
+        for i in range(4):
+            s.submit(Request(i, [0], 2, bool(i % 2)))
+        step = s.schedule()
+        self.assertEqual(len(s.pending), 2)
+        self.assertEqual(list(s.commit(step, [[EOS[0]], [EOS[1]]])), [
+            (0, [EOS[0]], "stop"), (1, [EOS[1]], None)])
+        s.cancel(3)
+        self.assertEqual(list(s.commit(s.schedule(), [[9, 10]])), [(1, [9], "length")])
+        list(s.commit(s.schedule(), [[7]]))
+        self.assertEqual(list(s.commit(s.schedule(), [[EOS[0], 9]])), [(2, [EOS[0]], "stop")])
+        self.assertIsNone(s.schedule())
+
+    def test_largest_batch_queue(self):
+        s = Scheduler(TABLE_WIDTH * 12, 8192, 1)
+        for i in range(SLOTS):
+            s.submit(Request(i, [1] * 65536, 4096))
+        step = s.schedule()
+        self.assertEqual(len(s.active), 12)
+        self.assertEqual(len(s.pending), 4)
+        self.assertEqual(len(s.free), 0)
+        self.assertEqual(len(step.rows[0].pages), TABLE_WIDTH)
+        self.assertEqual(step.rows[0].pages[-1] * PAGE, 65536 + 4096)
+        s.cancel(0)
+        self.assertEqual(s.schedule().rows[0].slot, 2)
+        self.assertEqual(s.active[1].id, 12)
+
+    def test_progress_and_exclusive_ownership(self):
+        rng = random.Random(38)
+        for drafts in (0, 1):
+            s = Scheduler(52, 193, drafts)
+            requests = [Request(i, [i] * rng.randint(1, 898), rng.randint(1, 31)) for i in range(150)]
+            for r in requests:
+                s.submit(r)
+            cancelled = set()
+            while (step := s.schedule()) is not None:
+                used = [p for req in s.active.values() for p in req.pages]
+                self.assertEqual(sorted(used + s.free), list(range(52)))
+                self.assertEqual(sorted(list(s.active) + s.slots), list(range(1, SLOTS + 1)))
+                outputs = []
+                for row in step.rows:
+                    r = s.active[row.slot]
+                    self.assertEqual(row.start, len(r.prompt) + len(r.generated) - 1 if r.generated else r.done)
+                    self.assertLessEqual(row.start + len(row.ids) + drafts, len(r.pages) * PAGE)
+                    n = 1 if step.prefill else rng.randint(1, drafts + 1)
+                    outputs.append([r.id] * n)
+                list(s.commit(step, outputs))
+                if s.active and rng.random() < 0.15:
+                    r = rng.choice(list(s.active.values()))
+                    s.cancel(r.id)
+                    cancelled.add(r.id)
+            self.assertEqual(len(s.free), 52)
+            for r in requests:
+                if r.id not in cancelled:
+                    self.assertEqual(r.generated, [r.id] * r.limit)
+
+
+if __name__ == "__main__":
+    unittest.main()
