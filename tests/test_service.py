@@ -80,6 +80,22 @@ class TestEndpoints(unittest.IsolatedAsyncioTestCase):
             resp = await self.client.post("/v1/completions", json=body)
             self.assertEqual(resp.status, 400)
 
+    async def test_partial_final_group_metrics(self):
+        # Verify two full draft groups. Clip the last group at the output budget.
+        self.service.scheduler.drafts = 3
+        self.service.accepted = [0, 0, 0]
+        groups = iter([[[1]], [[2, 3, 2]], [[3, 1, 2, 1]]])
+        self.service.pool.step = lambda step: next(groups)
+        response = await self.client.post("/v1/completions", json={"prompt": [1], "max_tokens": 5})
+        self.assertEqual((await response.json())["usage"]["completion_tokens"], 5)
+        metrics = await (await self.client.get("/metrics")).text()
+        self.assertIn("netinfer:decode_steps_total 2\n", metrics)
+        self.assertIn("netinfer:decode_delivered_total 4\n", metrics)
+        self.assertIn("vllm:spec_decode_num_draft_tokens_total 6\n", metrics)
+        self.assertIn("vllm:spec_decode_num_accepted_tokens_total 5\n", metrics)
+        for pos, count in enumerate((2, 2, 1)):
+            self.assertIn(f'spec_decode_num_accepted_tokens_per_pos_total{{position="{pos}"}} {count}\n', metrics)
+
     async def test_concurrent_and_release(self):
         async def generate(i):
             body = {"prompt": [1] * (123 + i), "max_tokens": 5 + i, "return_token_ids": True}

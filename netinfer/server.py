@@ -23,7 +23,8 @@ class Service:
         self.pending = asyncio.Queue()
         self.cancelled = set()
         self.sequence = itertools.count()
-        self.drafts = self.accepted = 0
+        self.steps = self.delivered = 0
+        self.accepted = [0] * cfg.drafts
 
     async def drive(self):
         scheduler = self.scheduler
@@ -53,10 +54,14 @@ class Service:
             if step is None:
                 continue
             outputs = await asyncio.to_thread(self.pool.step, step)
-            if not step.prefill and scheduler.drafts:
-                self.drafts += len(step.rows)
-                self.accepted += sum(len(ids) - 1 for ids in outputs)
+            if not step.prefill:
+                self.steps += len(step.rows)
+                for ids in outputs:
+                    for pos in range(len(ids) - 1):
+                        self.accepted[pos] += 1
             for rid, ids, reason in scheduler.commit(step, outputs):
+                if not step.prefill:
+                    self.delivered += len(ids)
                 if rid in self.queues:
                     self.queues[rid].put_nowait((ids, reason))
 
@@ -68,11 +73,15 @@ class Service:
             f"vllm:num_requests_running {len(s.active)}",
             f"vllm:num_requests_waiting {len(s.pending) + self.pending.qsize()}",
             "vllm:num_preemptions_total 0",
+            f"netinfer:decode_steps_total {self.steps}",
+            f"netinfer:decode_delivered_total {self.delivered}",
         ]
         if s.drafts:
-            rows.extend([f"vllm:spec_decode_num_drafts_total {self.drafts}",
-                         f"vllm:spec_decode_num_draft_tokens_total {self.drafts * s.drafts}",
-                         f"vllm:spec_decode_num_accepted_tokens_total {self.accepted}"])
+            rows.extend([f"vllm:spec_decode_num_drafts_total {self.steps}",
+                         f"vllm:spec_decode_num_draft_tokens_total {self.steps * s.drafts}",
+                         f"vllm:spec_decode_num_accepted_tokens_total {sum(self.accepted)}"])
+            rows.extend(f'vllm:spec_decode_num_accepted_tokens_per_pos_total{{position="{i}"}} {count}'
+                        for i, count in enumerate(self.accepted))
         return web.Response(text="\n".join(rows) + "\n")
 
     def parse(self, body, chat):

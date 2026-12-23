@@ -27,10 +27,31 @@ def linear(x, w):
     return matmul(*npu.npu_dynamic_quant(x), w)
 
 
-def project(x, residual, gamma, w):
+def scatter_sum(x):
+    local = x.new_empty((x.shape[0] // TP, x.shape[1]))
+    dist.reduce_scatter_tensor(local, x)
+    return local
+
+
+def row(q, scale, w, comm):
+    if comm is not None:
+        return npu.npu_mm_reduce_scatter_base(
+            q, w.w, comm, TP, x1_scale=scale, x2_scale=w.scale.float(),
+            output_dtype=torch.bfloat16, comm_mode="aiv")
+    return reduce(matmul(q, scale, w))
+
+
+def column(q, scale, w, sp):
+    if sp:
+        q = gather(q).flatten(0, 1)
+        scale = gather(scale).flatten()
+    return matmul(q, scale, w)
+
+
+def project(x, residual, gamma, w, sp):
     q, _, residual, scale, _ = npu.npu_add_rms_norm_dynamic_quant(
         x, residual, gamma, output_mask=[True, False])
-    return matmul(q, scale, w), residual
+    return column(q, scale, w, sp), residual
 
 
 def reduce(x):
@@ -44,10 +65,10 @@ def gather(x):
     return out.view(TP, *x.shape)
 
 
-def embed(s: State, ids):
+def embed(s: State, ids, sp=False):
     local = ids - s.rank * SHARD
     hidden = F.embedding(local.clamp(0, SHARD - 1), s.weights.embedding)
-    return reduce(hidden.masked_fill(((local < 0) | (local >= SHARD))[:, None], 0))
+    return (scatter_sum if sp else reduce)(hidden.masked_fill(((local < 0) | (local >= SHARD))[:, None], 0))
 
 
 def greedy(s: State, hidden, draft=False):
@@ -105,19 +126,20 @@ def full(x, w, s: State, b: Batch, i: int):
     return (out * gate.sigmoid()).view(-1, 1536)
 
 
-def layer(x, residual, w: Layer, s: State, b: Batch, i: int):
+def layer(x, residual, w: Layer, s: State, b: Batch, i: int, sp=None):
     if residual is None:
-        x, residual = linear(npu.npu_rms_norm(x, w.before)[0], w.project), x
+        q, scale = npu.npu_dynamic_quant(npu.npu_rms_norm(x, w.before)[0])
+        x, residual = column(q, scale, w.project, sp), x
     else:
-        x, residual = project(x, residual, w.before, w.project)
+        x, residual = project(x, residual, w.before, w.project, sp)
     if isinstance(w.attention, Delta):
         x = delta(x, w.attention, s, b, i - i // 4)
     else:
         x = full(x, w.attention, s, b, i // 4)
-    x = reduce(linear(x, w.output))
-    x, residual = project(x, residual, w.after, w.gate_up)
-    down = linear(npu.npu_swiglu(x), w.down) if b.prefill else matmul(*kernels.swiglu(x), w.down)
-    return reduce(down), residual
+    x = row(*npu.npu_dynamic_quant(x), w.output, sp)
+    x, residual = project(x, residual, w.after, w.gate_up, sp)
+    ff = npu.npu_dynamic_quant(npu.npu_swiglu(x)) if b.prefill else kernels.swiglu(x)
+    return row(*ff, w.down, sp), residual
 
 
 def mtp(s, b, ids, hidden):
@@ -152,10 +174,15 @@ def forward(s: State, b: Batch):
             h = mtp(s, b.draft_step(offset), ids[-1].contiguous(), h)
             ids.append(greedy(s, h, draft=True))
         b.ids = torch.stack(ids, dim=1).flatten()
-    x, residual = embed(s, b.ids), None
+    sp = None
+    if b.prefill and b.ids.numel() >= 2048 and b.ids.numel() % TP == 0:
+        sp = dist.group.WORLD._get_backend(torch.device("npu")).get_hccl_comm_name(s.rank)
+    x, residual = embed(s, b.ids, sp), None
     for i, w in enumerate(s.weights.layers):
-        x, residual = layer(x, residual, w, s, b, i)
+        x, residual = layer(x, residual, w, s, b, i, sp)
     hidden = npu.npu_add_rms_norm(x, residual, s.weights.norm)[0]
+    if sp:
+        hidden = gather(hidden).flatten(0, 1)
     target = greedy(s, hidden.index_select(0, b.last) if b.prefill else hidden)
     if s.width == 1:
         return target[:, None]

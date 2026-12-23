@@ -15,7 +15,7 @@ class State:
         self.rank, self.weights, self.width = rank, weights, 1 + drafts
         n = SLOTS + SLOTS // 2  # At most 7 graph padding rows, each with independent state.
         self.table = torch.full((n, TABLE_WIDTH), pages, device="npu", dtype=torch.int32)
-        self.table[:, 0] = torch.arange(pages, pages + n, device="npu", dtype=torch.int32)
+        self.scratch = torch.arange(pages, pages + n, device="npu", dtype=torch.int32)
         self.draft = torch.zeros((n, 1), device="npu", dtype=torch.int32)
         self.hidden = torch.zeros((n, 5120), device="npu", dtype=torch.bfloat16)
         # Each dummy row gets its own page for warmup, capture and padding.

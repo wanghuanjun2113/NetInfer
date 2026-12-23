@@ -1,5 +1,7 @@
 """One coordinator and four isolated rank processes. Changes only run between requests."""
 
+import contextlib
+import gc
 import hashlib
 import inspect
 import linecache
@@ -99,6 +101,7 @@ def worker(rank, port, config, channel):
                 if command == "step":
                     result = active(payload)
                     reply = result.tolist() if rank == 0 else None
+                    del result
                 elif command == "prepare":
                     torch.npu.synchronize()
                     try:
@@ -107,18 +110,31 @@ def worker(rank, port, config, channel):
                         staged = None
                         reply = traceback.format_exc(limit=4)
                 elif command == "check":
+                    # Only one graph pool fits next to the model and long-context cache.
+                    # Keep the previous callable until all ranks vote to commit.
+                    if active is not None:
+                        active.graphs.clear()
+                        gc.collect()
+                        torch.npu.empty_cache()
                     staged = Runner(state, staged, config.graphs)
                     reply = probe(staged)
                 elif command == "commit":
                     active, staged, reply = staged, None, None
                 elif command == "abort":
+                    rebuild = isinstance(staged, Runner) and active is not None
                     staged, reply = None, None
+                    if rebuild and config.graphs:
+                        torch.npu.synchronize()
+                        gc.collect()
+                        torch.npu.empty_cache()
+                        active = Runner(state, active.forward, True)
                 else:
                     raise RuntimeError(command)
                 channel.send(("ok", reply))
         dist.destroy_process_group()
     except BaseException:
-        channel.send(("error", traceback.format_exc()))
+        with contextlib.suppress(BrokenPipeError, OSError):
+            channel.send(("error", traceback.format_exc()))
         raise
     finally:
         channel.close()

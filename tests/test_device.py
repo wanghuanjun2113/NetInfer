@@ -26,6 +26,7 @@ class TestDevice(unittest.TestCase):
         print("device", torch.npu.get_device_name(0), torch.npu.device_count(), flush=True)
         torch.manual_seed(42)
         cls.s = State(0, SimpleNamespace(embedding=torch.zeros(1).npu()), pages=32, drafts=1)
+        cls.s.table[:, 0] = cls.s.scratch
 
     def test_linear(self):
         w = torch.randint(-120, 121, (5120, 4128), dtype=torch.int8)

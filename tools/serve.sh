@@ -15,7 +15,7 @@ for rank in 0 1 2 3; do
         grep -Fq "No running processes found in NPU $rank " <<<"$inventory" ||
         { echo "NPU $rank busy, unhealthy or not a 910B4" >&2; exit 1; }
 done
-exec docker run --rm --name "$name" --shm-size=16g --ulimit memlock=-1:-1 \
+exec docker run --rm --privileged --name "$name" --shm-size=16g --ulimit memlock=-1:-1 \
     --device /dev/davinci0 --device /dev/davinci1 --device /dev/davinci2 --device /dev/davinci3 \
     --device /dev/davinci_manager --device /dev/devmm_svm --device /dev/hisi_hdc \
     -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \

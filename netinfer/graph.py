@@ -68,6 +68,7 @@ class Runner:
         self.state, self.forward = state, forward
         self.graphs = {}
         if graphs:
+            state.table[:, 0] = state.scratch
             stream, update = torch.npu.Stream(), torch.npu.Stream()
             pool = torch.npu.graph_pool_handle()
             torch.npu.synchronize()

@@ -47,6 +47,7 @@ class TestDecode(unittest.TestCase):
         torch.npu.config.allow_internal_format = True
         torch.manual_seed(3008)
         s = State(0, random_weights(), pages=32, drafts=6)
+        s.table[:, 0] = s.scratch
         pre = Step(True, (Row(1, 0, [1] * 125, (0, 1)), Row(2, 0, [55] * 132, (7, 5))))
         with patch.object(model, "reduce", lambda x: x), \
                 patch.object(model, "gather", lambda x: torch.stack([x] * 4)), \
