@@ -10,11 +10,11 @@ if os.environ.get("NETINFER_TEST_DEVICE") != "1":
 import torch
 import torch_npu as npu
 
-from netinfer.graph import DecodeGraph, PromptGraph
+from netinfer.graph import DecodeGraph, PromptGraph, Runner
 from netinfer.kernels import apply_gate, norm_gate, prepare_gdn, qkv, rescale, swiglu
-from netinfer.model import delta, full, half_batches, linear
+from netinfer.model import delta, full, linear
 from netinfer.scheduler import Row, Step
-from netinfer.state import Batch, State, decode_input
+from netinfer.state import Batch, State, decode_input, half_batches
 from netinfer.weights import Delta, Full, Matrix
 
 
@@ -256,6 +256,46 @@ class TestDevice(unittest.TestCase):
         torch.testing.assert_close(torch.cat([a, b]), whole[:256], rtol=.01, atol=.001)
         torch.testing.assert_close(s.ssm[0, 3].cpu(), s.ssm[0, 1].cpu(), rtol=.001, atol=.0001)
         self.assertTrue(torch.equal(s.conv[0, 3, :3].cpu(), s.conv[0, 1, :3].cpu()))
+
+    def test_prompt_graph_selection_and_padding(self):
+        s = self.s
+
+        def run(state, b):
+            return torch.cat((b.last, b.halves[1].tail, b.locations))
+
+        graph = PromptGraph(s, run, torch.npu.Stream(), torch.npu.graph_pool_handle(), 3072, padded=True)
+        runner = Runner(s, None, False)
+        runner.prompt = {(3072, 0, 0): graph}
+        for n in (2049, 3008, 3072, 2951):
+            pages = tuple(torch.randperm(32)[:(n + 127) // 128].tolist())
+            step = Step(True, (Row(8, 0, [1] * n, pages),))
+            self.assertIs(runner.match_prompt(step), graph)
+            out = runner(step).cpu()
+            self.assertEqual(out[:4].tolist(), [n - 1, n - 1539, n - 1538, n - 1537])
+            self.assertTrue(torch.equal(out[4:4+n], Batch(s, step).locations.cpu()))
+            self.assertTrue((out[4+len(pages)*128:] >= 32*128).all())
+            self.assertEqual(len(set(out[4:].tolist())), 3072)
+        for n in (2048, 3073):
+            step = Step(True, (Row(8, 0, [1] * n),))
+            with self.assertRaises(ValueError):
+                graph.replay(Batch(s, step))
+        self.assertIsNone(runner.match_prompt(Step(True, (Row(8, 1024, [1] * 3008),))))
+
+    def test_three_row_graph_changes_slot_order_on_both_sides_of_cut(self):
+        s = self.s
+
+        def run(state, b):
+            parts = b.halves or half_batches(state, b)
+            return torch.cat([torch.cat([p.slots, p.table[:, 0], p.locations.int()]) for p in parts])
+
+        graph = PromptGraph(s, run, torch.npu.Stream(), torch.npu.graph_pool_handle(), 1024, count=3)
+        for slots in ((11, 6, 2), (2, 11, 6), (16, 3, 5)):
+            pages = torch.randperm(32)[:24].view(3, 8).tolist()
+            rows = tuple(Row(j, 0, [j] * 1024, tuple(p)) for j, p in zip(slots, pages, strict=True))
+            step = Step(True, rows)
+            s.admit(step)
+            b = Batch(s, step)
+            self.assertTrue(torch.equal(run(s, b).cpu(), graph.replay(b).cpu()))
 
     def test_prompt_graph_refreshes_slot_and_page_map(self):
         s = self.s

@@ -64,8 +64,17 @@ def apply_gate(x, gate):
     return out
 
 
+@triton.jit
+def _shift(t, n, TAIL):
+    # Put empty 64-token chunks first. The final GDN state is exported
+    # in FP32 only for the last chunk, while internal states round to BF16.
+    last = tl.load(TAIL + 2).to(tl.int32)
+    index = t + ((n - last - 1) // 64) * 64
+    return tl.where(index < n, index, index - n)
+
+
 @triton.jit(do_not_specialize=["n"])
-def _gates(X, A, DT, G, B, n):
+def _gates(X, A, DT, G, B, n, TAIL):
     t = tl.program_id(0) * 64 + tl.arange(0, 64)[:, None]
     h = tl.arange(0, 16)[None, :]
     p = t * 4128 + 4096 + h
@@ -74,22 +83,32 @@ def _gates(X, A, DT, G, B, n):
     b = tl.load(X + p, valid, 0.).to(tl.float32)
     s = a + tl.load(DT + h, h < 12, 0.)
     decay = -tl.exp(tl.load(A + h, h < 12, 0.)) * tl.where(s > 20., s, tl.log(1. + tl.exp(s)))
-    tl.store(G + t * 12 + h, decay, valid)
-    tl.store(B + t * 12 + h, tl.sigmoid(b), valid)
+    beta = tl.sigmoid(b)
+    dst = t
+    if TAIL is not None:
+        last = tl.load(TAIL + 2).to(tl.int32)
+        decay = tl.where(t <= last, decay, 0.)
+        beta = tl.where(t <= last, beta, 0.)
+        dst = _shift(t, n, TAIL)
+    tl.store(G + dst * 12 + h, decay, valid)
+    tl.store(B + dst * 12 + h, beta, valid)
 
 
-def gates(x, w):
+def gates(x, w, tail=None):
     n = x.shape[0]
     g, beta = x.new_empty((1, n, 12), dtype=torch.float32), x.new_empty((1, n, 12))
-    _gates[(triton.cdiv(n, 64),)](x, w.log_a, w.bias, g, beta, n)
+    _gates[(triton.cdiv(n, 64),)](x, w.log_a, w.bias, g, beta, n, tail)
     return g, beta
 
 
 @triton.jit(do_not_specialize=["rows"])
-def _norm_gate(X, PROJ, W, OUT, rows, SW, SA, BLOCK: tl.constexpr):
+def _norm_gate(X, PROJ, W, OUT, rows, SW, SA, TAIL, BLOCK: tl.constexpr):
     row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)[:, None]
     d = tl.arange(0, 128)[None, :]
-    x = tl.load(X + row * 128 + d, row < rows, 0.).to(tl.float32)
+    source = row
+    if TAIL is not None:
+        source = _shift(row // 12, rows // 12, TAIL) * 12 + row % 12
+    x = tl.load(X + source * 128 + d, row < rows, 0.).to(tl.float32)
     z = tl.load(PROJ + row // 12 * 4128 + 2560 + row % 12 * 128 + d, row < rows, 0.).to(tl.float32)
     if SW is not None:
         gain = tl.load(SW + 2560 + row % 12 * 128 + d).to(tl.float32) * tl.load(SA + row // 12, row < rows, 0.)
@@ -99,11 +118,11 @@ def _norm_gate(X, PROJ, W, OUT, rows, SW, SA, BLOCK: tl.constexpr):
     tl.store(OUT + row * 128 + d, x * inv[:, None] * w * (z * tl.sigmoid(z)), row < rows)
 
 
-def norm_gate(x, projection, weight, sw=None, sa=None):
+def norm_gate(x, projection, weight, sw=None, sa=None, tail=None):
     rows = projection.shape[0] * 12
     out = x.new_empty((projection.shape[0], 1536))
     block = 32 if rows >= 1024 else 4
-    _norm_gate[(triton.cdiv(rows, block),)](x, projection, weight, out, rows, sw, sa, block)
+    _norm_gate[(triton.cdiv(rows, block),)](x, projection, weight, out, rows, sw, sa, tail, block)
     return out
 
 
@@ -242,7 +261,7 @@ def decode_gdn(x, w, conv, state, slots, log, past, accepted, width, block=64, s
 
 
 @triton.jit(do_not_specialize=["n"])
-def _conv(X, WEIGHT, HISTORY, OUT, n, T: tl.constexpr):
+def _conv(X, WEIGHT, HISTORY, OUT, n, TAIL, T: tl.constexpr):
     tile, h = tl.program_id(0), tl.program_id(1)
     t = tile * T + tl.arange(0, T)[:, None]
     d = h * 128 + tl.arange(0, 128)[None, :]
@@ -259,16 +278,19 @@ def _conv(X, WEIGHT, HISTORY, OUT, n, T: tl.constexpr):
     for k in tl.static_range(4):
         window = extract_slice(buf, (k, 0), (T, 128), (1, 1))
         y += window.to(tl.float32) * tl.load(WEIGHT + k * 2560 + d).to(tl.float32)
+    if TAIL is not None:
+        t = _shift(t, n, TAIL)
     off = (h * n + t) * 128 + tl.arange(0, 128)[None, :]
     tl.store(OUT + off, y * tl.sigmoid(y))
 
 
-def prefill_conv(x, w, history):
+def prefill_conv(x, w, history, tail=None):
     tile = 64
     n = len(x)
     out = x.new_empty((20, n, 128))
-    _conv[(n // tile, 20)](x, w.conv, history, out, n, tile)
-    history.copy_(x[-3:, :2560])
+    _conv[(n // tile, 20)](x, w.conv, history, out, n, tail, tile)
+    last = x[-3:] if tail is None else x.index_select(0, tail)
+    history.copy_(last[:, :2560])
     return out
 
 

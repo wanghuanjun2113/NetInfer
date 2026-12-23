@@ -5,7 +5,7 @@ import torch_npu as npu
 
 from . import CONTEXT, PAGE, SLOTS
 from .scheduler import Row, Step
-from .state import Batch, State, decode_input
+from .state import Batch, State, decode_input, half_batches
 
 
 class DecodeGraph:
@@ -85,22 +85,31 @@ class DecodeGraph:
 
 
 class PromptGraph:
-    """One fixed span of a request. Both halves read the same live page table."""
+    """One uniform prefill shape. Both halves use the current call’s slots, page map and input."""
 
-    def __init__(self, state, forward, stream, pool, length=2048, offset=0):
+    def __init__(self, state, forward, stream, pool, length=2048, offset=0, count=1, padded=False):
         ids = [42] * length
-        sample = Step(True, (Row(1, offset, ids, tuple(range((offset + length) // PAGE))),))
+        pages = (offset + length) // PAGE
+        sample = Step(True, tuple(Row(j + 1, offset, ids, tuple(range(j * pages, (j + 1) * pages)))
+                                  for j in range(count)))
         torch.npu.synchronize()
         state.admit(sample)
         self.batch = b = Batch(state, sample)
-        b.halves = []
-        half = length // 2
-        for start in (0, half):
-            part = Batch(state, Step(True, (Row(1, offset + start, ids[:half]),)))
-            part.ids = b.ids[start:start+half]
-            part.locations = b.locations[start:start+half]
-            part.slots, part.table, part.state_ids = b.slots, b.table, b.state_ids
-            b.halves.append(part)
+        self.length = count * length
+        b.padded = padded
+        self.scratch = state.scratch
+        b.halves = half_batches(state, b)
+        half = self.length // 2
+        for index, part in enumerate(b.halves):
+            start = index * half
+            part.ids = b.ids[start:start + half]
+            part.locations = b.locations[start:start + half]
+            if count == 1:
+                part.slots, part.table, part.state_ids = b.slots, b.table, b.state_ids
+            else:
+                part.route = slice(0, len(part.rows)) if not index else slice(-len(part.rows), None)
+            if index and padded:
+                part.tail = torch.arange(half - 3, half, device=b.ids.device)
         self.graph = torch.npu.NPUGraph()
         stream.wait_stream(torch.npu.current_stream())
         with torch.npu.stream(stream):
@@ -111,8 +120,30 @@ class PromptGraph:
             self.graph.replay()
 
     def replay(self, batch):
-        for field in ("ids", "slots", "state_ids", "table", "locations", "future"):
-            getattr(self.batch, field).copy_(getattr(batch, field))
+        target = self.batch
+        n = len(batch.ids)
+        if n != self.length and not (target.padded and self.length - 1024 < n < self.length):
+            raise ValueError("invalid prefill size for graph")
+        for field in ("slots", "state_ids", "table", "future", "last"):
+            getattr(target, field).copy_(getattr(batch, field))
+        if len(batch.rows) > 1:
+            for part in target.halves:
+                for field in ("slots", "state_ids", "table"):
+                    getattr(part, field).copy_(getattr(batch, field)[part.route])
+        target.ids[:n].copy_(batch.ids)
+        if target.padded:
+            # Only three real convolution positions are handed to the next step.
+            end = n - self.length // 2
+            target.halves[-1].tail.copy_(torch.arange(end - 3, end, device=batch.ids.device))
+        if n == self.length:
+            target.locations.copy_(batch.locations)
+        else:
+            target.ids[n:].zero_()
+            pages = (n + PAGE - 1) // PAGE
+            limit = self.length // PAGE
+            target.table[0, pages:limit].copy_(self.scratch[:limit - pages])
+            blocks = target.table[0].index_select(0, target.pos // PAGE)
+            target.locations.copy_(blocks * PAGE + target.pos % PAGE)
         self.graph.replay()
         return self.result
 
@@ -133,20 +164,36 @@ class Runner:
                     self.graphs[width, size] = DecodeGraph(state, forward, size, pool, stream, update, width,
                                                            workspaces)
             if state.prefill_group is not None:
-                self.prompt[2048, 0] = PromptGraph(state, forward, stream, pool)
-                for offset in range(0, CONTEXT, 8192):
-                    self.prompt[8192, offset] = PromptGraph(state, forward, stream, pool, 8192, offset)
+                for length in (2048, 4096, 8192):
+                    for count in range(1, 8192 // length + 1):
+                        self.prompt[length, 0, count] = PromptGraph(state, forward, stream, pool, length, count=count)
+                # Count zero denotes a single cold row with a variable final segment.
+                for length in range(3072, 8193, 1024):
+                    self.prompt[length, 0, 0] = PromptGraph(state, forward, stream, pool, length, padded=True)
+                for offset in range(8192, CONTEXT, 8192):
+                    self.prompt[8192, offset, 1] = PromptGraph(state, forward, stream, pool, 8192, offset)
             torch.npu.synchronize()
+
+    def match_prompt(self, step):
+        if not self.prompt:
+            return None
+        rows = step.rows
+        length, start = len(rows[0].ids), rows[0].start
+        if any(r.start != start or len(r.ids) != length for r in rows):
+            return None
+        graph = self.prompt.get((length, start, len(rows)))
+        if graph is None and len(rows) == 1 and start == 0 and 2048 < length <= 8192:
+            return self.prompt[(length + 1023) // 1024 * 1024, 0, 0]
+        return graph
 
     def __call__(self, step):
         s = self.state
         if step.prefill:
             s.admit(step)
             batch = Batch(s, step)
-            if self.prompt and len(step.rows) == 1:
-                graph = self.prompt.get((len(batch.ids), step.rows[0].start))
-                if graph:
-                    return graph.replay(batch)
+            graph = self.match_prompt(step)
+            if graph is not None:
+                return graph.replay(batch)
             return self.forward(s, batch)
         if self.graphs:
             return self.graphs[step.width or s.width, len(step.rows)].replay(s, self.forward, step)

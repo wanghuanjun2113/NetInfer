@@ -12,8 +12,7 @@ from fla_npu.ops.ascendc import (
 )
 
 from . import PAGE, TP, VOCAB, kernels
-from .scheduler import Row, Step
-from .state import Batch, State, verify
+from .state import Batch, State, half_batches, verify
 from .weights import Delta, Layer, Matrix
 
 ABI = 2
@@ -101,14 +100,14 @@ def delta(x, w: Delta, s: State, b: Batch, i: int, scales=(None, None)):
             history = selected[0, :3]
             if b.cold:
                 history.zero_()
-            packed = kernels.prefill_conv(x, w, history)
+            packed = kernels.prefill_conv(x, w, history, b.tail)
             conv.index_copy_(0, b.state_ids, selected)
         else:
             packed = causal_conv1d_fn(x[:, :2560].contiguous(), w.conv, None, conv_states=conv,
                                       query_start_loc=b.starts, cache_indices=b.slots,
                                       has_initial_state=b.initial, activation="silu", head_num=20)
         q, k, v = (part.unsqueeze(0) for part in packed.split((4, 4, 12), dim=0))
-        decay, beta = kernels.gates(x, w)
+        decay, beta = kernels.gates(x, w, b.tail)
         # The FLA prefill kernel returns a new final state. Fresh rows never read a previous occupant.
         initial = s.zero_state[:len(b.rows)] if b.cold else recurrent.index_select(0, b.state_ids)
         if b.mixed:
@@ -121,6 +120,7 @@ def delta(x, w: Delta, s: State, b: Batch, i: int, scales=(None, None)):
             scale=128 ** -0.5, layout="BNSD", use_qk_l2norm_in_kernel=True,
             disable_recompute=False, state_v_first=False)
         recurrent.index_copy_(0, b.state_ids, final.transpose(-1, -2).contiguous().to(recurrent.dtype))
+        return kernels.norm_gate(out, x, w.norm, tail=b.tail)
     else:
         mixed = x[:, :2560].contiguous()
         packed = causal_conv1d_update(
@@ -138,18 +138,19 @@ def delta(x, w: Delta, s: State, b: Batch, i: int, scales=(None, None)):
 
 def full(x, w, s: State, b: Batch, i: int, scales=(None, None)):
     kc, vc = s.kv[i]
-    if b.cold and i != 16:
+    draft_prompt = i == 16 and b.prefill
+    last_only = draft_prompt and not b.padded
+    cold = b.cold and not last_only
+    if cold:
         q, k, v, gate = kernels.qkv(x, w, b.trig, *scales)
         npu.npu_scatter_pa_kv_cache(k, v, kc, vc, b.locations, cache_mode="Norm")
     else:
         q, k, v, gate = kernels.qkv(x, w, b.trig, *scales, b.locations, (kc, vc))
     # The one-layer MTP needs K/V for all positions, but only the last query
     # of each prefill row is consumed. Keep absolute RoPE and full history.
-    last_only = i == 16 and b.prefill
     if last_only:
         q = q.index_select(0, b.last)
         gate = gate.index_select(0, b.last)
-    cold = b.cold and not last_only
     causal = (b.prefill or b.width > 1) and not last_only
     args = dict(query=q, key=k if cold else kc.flatten(2), value=v if cold else vc.flatten(2),
                 num_heads=6, num_key_value_heads=1, input_layout="TND", scale=1 / 16,
@@ -161,6 +162,10 @@ def full(x, w, s: State, b: Batch, i: int, scales=(None, None)):
         out = b.capture.attention(args)
     else:
         out = npu.npu_fused_infer_attention_score(**args)[0]
+    if draft_prompt and b.padded:
+        # Causality excludes all dummy keys for the last real query.
+        out = out.index_select(0, b.last)
+        gate = gate.index_select(0, b.last)
     return kernels.apply_gate(out, gate)
 
 
@@ -226,20 +231,6 @@ def propose(s: State, b: Batch, hidden, target, last):
     s.draft.index_copy_(0, b.slots.long(), greedy(s, h, draft=True)[:, None])
 
 
-def half_batches(s, batch):
-    half = batch.ids.numel() // 2
-    a, b = [], []
-    left = half
-    for row in batch.rows:
-        n = min(len(row.ids), left)
-        if n:
-            a.append(Row(row.slot, row.start, row.ids[:n]))
-        if n < len(row.ids):
-            b.append(Row(row.slot, row.start + n, row.ids[n:]))
-        left -= n
-    return Batch(s, Step(True, tuple(a))), Batch(s, Step(True, tuple(b)))
-
-
 def schedule_exchange(s, out, residual, weight, last=False, split=False):
     comm = s.transfer
     # Allocate the return buffers on their consuming stream. Retain the source
@@ -269,6 +260,12 @@ def wait_exchange(item):
     return tensors, residual
 
 
+def align_rows(x):
+    """Align the projections and collectives without changing attention or recurrent lengths."""
+    padding = -len(x) % 128
+    return F.pad(x, (0, 0, 0, padding)) if padding else x
+
+
 def pipeline(s, batch):
     """Data flow per half: TP GEMM -> RS -> local residual/quant -> AG -> next TP GEMM."""
     halves = batch.halves or half_batches(s, batch)
@@ -279,7 +276,7 @@ def pipeline(s, batch):
         ids = half.ids - s.rank * SHARD
         embedding = F.embedding(ids.clamp(0, SHARD - 1), s.weights.embedding)
         embedding.masked_fill_(((ids < 0) | (ids >= SHARD))[:, None], 0)
-        items.append(schedule_exchange(s, embedding, None, layers[0].before))
+        items.append(schedule_exchange(s, align_rows(embedding), None, layers[0].before))
         del embedding
 
     for i, w in enumerate(layers):
@@ -287,13 +284,13 @@ def pipeline(s, batch):
         for j, b in enumerate(halves):
             quant, residual = wait_exchange(items[j])
             items[j] = None
-            x = mm(*quant, w.project)
+            x = mm(*quant, w.project)[:len(b.ids)]
             del quant
             if isinstance(w.attention, Delta):
                 x = delta(x, w.attention, s, b, i - i // 4)
             else:
                 x = full(x, w.attention, s, b, i // 4)
-            out = mm(*npu.npu_dynamic_quant(x), w.output)
+            out = mm(*npu.npu_dynamic_quant(align_rows(x)), w.output)
             items[j] = schedule_exchange(s, out, residual, w.after)
             del out, x
         last = i + 1 == len(layers)
@@ -307,7 +304,7 @@ def pipeline(s, batch):
             out = mm(*npu.npu_dynamic_quant(npu.npu_swiglu(x)), w.down)
             items[j] = schedule_exchange(s, out, residual, gamma, last, split)
             del out, x
-    return torch.cat([wait_exchange(item)[0][0] for item in items])
+    return torch.cat([wait_exchange(item)[0][0][:len(b.ids)] for item, b in zip(items, halves, strict=True)])
 
 
 def forward(s: State, b: Batch):
@@ -320,10 +317,11 @@ def forward(s: State, b: Batch):
             h = mtp(s, b.draft_step(offset), ids[-1].contiguous(), h)
             ids.append(greedy(s, h, draft=True))
         b.ids = torch.stack(ids, dim=1).flatten()
-    if b.prefill and (b.halves or (b.ids.numel() >= 4096 and b.ids.numel() % 256 == 0)):
+    n = b.ids.numel()
+    if b.prefill and (b.halves or n >= 6144 or (n >= 4096 and n % 256 == 0)):
         hidden = pipeline(s, b)
     else:
-        sp = b.prefill and b.ids.numel() >= 2048 and b.ids.numel() % TP == 0
+        sp = b.prefill and n >= 2048 and n % TP == 0
         x, residual = embed(s, b.ids, sp), None
         for i, w in enumerate(s.weights.layers):
             x, residual = layer(x, residual, w, s, b, i, sp)

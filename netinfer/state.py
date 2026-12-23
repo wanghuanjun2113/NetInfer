@@ -6,7 +6,7 @@ from copy import copy
 import torch
 
 from . import PAGE, SLOTS, TABLE_WIDTH
-from .scheduler import Step
+from .scheduler import Row, Step
 from .weights import Weights
 
 
@@ -61,6 +61,9 @@ class Batch:
         if step.prefill:
             self.rows = step.rows
             self.halves = None
+            self.padded = False
+            self.tail = None
+
             def tensor(seq, dtype=torch.int32):
                 return torch.tensor(list(seq), dtype=dtype, device=device)
 
@@ -116,6 +119,21 @@ class Batch:
         b.locations = self.locations[offset::self.width].contiguous()
         b.trig = self.trig[offset::self.width].contiguous()
         return b
+
+
+def half_batches(s, batch):
+    """Choose a page-aligned cut near the midpoint and retain the original request offsets."""
+    half = (batch.ids.numel() + 127) // 256 * 128
+    a, b = [], []
+    left = half
+    for row in batch.rows:
+        n = min(len(row.ids), left)
+        if n:
+            a.append(Row(row.slot, row.start, row.ids[:n]))
+        if n < len(row.ids):
+            b.append(Row(row.slot, row.start + n, row.ids[n:]))
+        left -= n
+    return Batch(s, Step(True, tuple(a))), Batch(s, Step(True, tuple(b)))
 
 
 def verify(inputs, predictions):

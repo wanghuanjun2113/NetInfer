@@ -5,7 +5,7 @@ import torch
 
 from netinfer import PAGE, SLOTS, TABLE_WIDTH
 from netinfer.scheduler import Row, Step
-from netinfer.state import Batch, decode_input, verify
+from netinfer.state import Batch, decode_input, half_batches, verify
 from netinfer.weights import shard
 
 
@@ -40,6 +40,29 @@ class TestLayout(unittest.TestCase):
         self.assertEqual(b.future.tolist(), [14, -1])
         self.assertEqual(b.locations[:2].tolist(), [23 * PAGE + 127, 3 * PAGE])
         self.assertEqual(b.pos[:4].tolist(), [127, 128, 0, 1])
+
+    def test_half_batches_keep_real_lengths_and_locations(self):
+        rows = (Row(5, 127, [1] * 2049), Row(8, 0, [2] * 4095), Row(1, 0, [3] * 2045))
+        batch = Batch(self.s, Step(True, rows))
+        left, right = half_batches(self.s, batch)
+        self.assertEqual(left.lengths, [2049, 2047])
+        self.assertEqual(right.lengths, [2048, 2045])
+        self.assertEqual(left.kv_lengths, [2176, 2047])
+        self.assertEqual(right.kv_lengths, [4095, 2045])
+        self.assertTrue(left.mixed and right.mixed)
+        self.assertEqual(right.slots.tolist(), [8, 1])
+        for name in ("ids", "pos", "locations", "trig"):
+            joined = torch.cat([getattr(part, name) for part in (left, right)])
+            self.assertTrue(torch.equal(joined, getattr(batch, name)))
+
+    def test_aligned_cut_between_requests(self):
+        for size in (2048, 4096):
+            rows = (Row(5, 0, [1] * size), Row(8, 0, [2] * size))
+            left, right = half_batches(self.s, Batch(self.s, Step(True, rows)))
+            self.assertTrue(left.cold and right.cold)
+            self.assertEqual(left.slots.tolist(), [5])
+            self.assertEqual(right.slots.tolist(), [8])
+            self.assertEqual((len(left.ids), len(right.ids)), (size, size))
 
     def test_all_decode_batch_sizes(self):
         for n in range(1, SLOTS + 1):
