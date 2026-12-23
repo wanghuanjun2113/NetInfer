@@ -3,32 +3,32 @@
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra.cann.extension import extract_slice, insert_slice
 
 
 @triton.jit
 def _qkv(X, QW, KW, ROT, Q, K, V, G):
     t = tl.program_id(0)
-    h = tl.arange(0, 8)[:, None]
-    d = tl.arange(0, 256)[None, :]
-    # Six interleaved (query, gate) pairs, then one (key, value) pair.
-    base = X + t * 3584 + h * 512
-    x = tl.load(base + d, h < 7, 0.).to(tl.float32)
-    other = tl.load(base + d + 256, h < 7, 0.)
-    gamma = tl.where(h == 6, tl.load(KW + d), tl.load(QW + d)).to(tl.float32)
+    pairs = tl.load(X + t * 3584 + tl.arange(0, 3584)).reshape(7, 512)
+    x = extract_slice(pairs, (0, 0), (7, 256), (1, 1)).to(tl.float32)
+    other = extract_slice(pairs, (0, 256), (7, 256), (1, 1))
+    d = tl.arange(0, 256)
+    gamma = tl.broadcast_to(tl.load(QW + d)[None, :], (7, 256))
+    gamma = insert_slice(gamma, tl.load(KW + d)[None, :], (6, 0), (1, 256), (1, 1))
     inv = (1. / tl.sqrt(tl.sum(x * x, axis=1) / 256. + 1.e-6))[:, None]
-    y = x * inv * gamma
-    pair = d ^ 32
-    alt = tl.load(base + pair, (h < 7) & (d < 64), 0.).to(tl.float32)
-    paired_gamma = tl.where(h == 6, tl.load(KW + pair), tl.load(QW + pair)).to(tl.float32)
-    cos = tl.load(ROT + t * 64 + d % 32).to(tl.float32)
-    sin = tl.load(ROT + t * 64 + d % 32 + 32).to(tl.float32)
-    rotated = y * cos + alt * inv * paired_gamma * tl.where(d < 32, -sin, sin)
-    y = tl.where(d < 64, rotated, y)
-    out = t * 1536 + h * 256 + d
-    tl.store(Q + out, y, h < 6)
-    tl.store(G + out, other, h < 6)
-    tl.store(K + t * 256 + d + (h - 6) * 256, y, h == 6)
-    tl.store(V + t * 256 + d + (h - 6) * 256, other, h == 6)
+    y = x * inv * gamma.to(tl.float32)
+    u = extract_slice(y, (0, 0), (7, 32), (1, 1))
+    v = extract_slice(y, (0, 32), (7, 32), (1, 1))
+    cos = tl.load(ROT + t * 64 + tl.arange(0, 32)).to(tl.float32)[None, :]
+    sin = tl.load(ROT + t * 64 + 32 + tl.arange(0, 32)).to(tl.float32)[None, :]
+    y = insert_slice(y, u * cos - v * sin, (0, 0), (7, 32), (1, 1))
+    y = insert_slice(y, u * sin + v * cos, (0, 32), (7, 32), (1, 1))
+    q = t * 1536 + tl.arange(0, 1536)
+    k = t * 256 + d
+    tl.store(Q + q, extract_slice(y, (0, 0), (6, 256), (1, 1)).reshape(1536))
+    tl.store(G + q, extract_slice(other, (0, 0), (6, 256), (1, 1)).reshape(1536))
+    tl.store(K + k, extract_slice(y, (6, 0), (1, 256), (1, 1)).reshape(256))
+    tl.store(V + k, extract_slice(other, (6, 0), (1, 256), (1, 1)).reshape(256))
 
 
 def qkv(x, norm, trig):
