@@ -159,6 +159,21 @@ class TestChanges(unittest.TestCase):
 
             self.assertEqual(probe(run), list(range(8)))
 
+    def test_probe_covers_both_adaptive_graphs(self):
+        import torch
+
+        calls = []
+
+        def run(step):
+            if step.prefill:
+                return torch.tensor([[0]])
+            n = step.width or 7
+            calls.append((n, step.rows[0].accepted))
+            return torch.arange(step.rows[0].ids[0]+1, step.rows[0].ids[0]+n+1)[None]
+
+        self.assertEqual(probe(run, adaptive=True), list(range(8)))
+        self.assertEqual(calls, [(4, 1), (7, 4)])
+
     def test_no_partial_commit(self):
         code = b"ABI=2\nk=1", b"ABI=2\ndef forward(s,b):return 1"
         digest, _ = stage(code)

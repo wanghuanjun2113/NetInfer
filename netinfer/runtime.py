@@ -54,14 +54,15 @@ def stage(code):
     return digest, model.forward
 
 
-def probe(run):
+def probe(run, adaptive=False):
     """Fixed probe on scratch requests, only while the service is drained."""
     first = [248045, 846, 198, 17, 10, 17, 28, 248046, 198, 248045, 74455, 198]
     tokens = run(Step(True, (Row(1, 0, first, (0,)),)))[0].tolist()
     accepted = 1
     while len(tokens) < 8:
         row = Row(1, len(first) + len(tokens) - 1, [tokens[-1]], accepted=accepted)
-        more = [i for i in run(Step(False, (row,)))[0].tolist() if i >= 0]
+        width = 4 if adaptive and len(tokens) == 1 else 0
+        more = [i for i in run(Step(False, (row,), width))[0].tolist() if i >= 0]
         if not more:
             raise RuntimeError("no verified output from probe")
         accepted = len(more)
@@ -125,7 +126,7 @@ def worker(rank, port, config, channel):
                         gc.collect()
                         torch.npu.empty_cache()
                     staged = Runner(state, staged, config.graphs, config.adaptive)
-                    reply = probe(staged)
+                    reply = probe(staged, config.adaptive)
                 elif command == "commit":
                     active, staged, reply = staged, None, None
                 elif command == "abort":
