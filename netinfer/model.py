@@ -82,24 +82,32 @@ def delta(x, w: Delta, s: State, b: Batch, i: int):
     if not b.prefill and s.width > 1:
         out = kernels.decode_gdn(x, w, conv, recurrent, b.slots, s.updates[i], b.replay, b.accepted, b.width)
         return kernels.norm_gate(out, x, w.norm)
-    mixed = x[:, :2560].contiguous()
     if b.prefill:
-        packed = causal_conv1d_fn(mixed, w.conv, None, conv_states=conv,
-                                  query_start_loc=b.starts, cache_indices=b.slots,
-                                  has_initial_state=b.initial, activation="silu", head_num=20)
+        if len(b.rows) == 1 and not len(x) % 64:
+            history = conv[b.rows[0].slot, :3]
+            if b.cold:
+                history.zero_()
+            packed = kernels.prefill_conv(x, w, history)
+        else:
+            packed = causal_conv1d_fn(x[:, :2560].contiguous(), w.conv, None, conv_states=conv,
+                                      query_start_loc=b.starts, cache_indices=b.slots,
+                                      has_initial_state=b.initial, activation="silu", head_num=20)
         q, k, v = (part.unsqueeze(0) for part in packed.split((4, 4, 12), dim=0))
         decay, beta = kernels.gates(x, w)
         # The FLA prefill kernel returns a new final state. Fresh rows never read a previous occupant.
         initial = s.zero_state[:len(b.rows)] if b.cold else recurrent.index_select(0, b.state_ids)
         if b.mixed:
             initial.masked_fill_(~b.initial[:, None, None, None], 0.)
+        if not b.cold:
+            initial = initial.transpose(-1, -2).contiguous()
         out, final, *_ = chunk_gated_delta_rule_fwd(
             q, k, v, decay, beta, initial_state=initial,
             output_final_state=True, chunk_size=64, cu_seqlens=b.cu, chunk_indices=b.chunks,
             scale=128 ** -0.5, layout="BNSD", use_qk_l2norm_in_kernel=True,
-            disable_recompute=False, state_v_first=True)
-        recurrent.index_copy_(0, b.state_ids, final.to(recurrent.dtype))
+            disable_recompute=False, state_v_first=False)
+        recurrent.index_copy_(0, b.state_ids, final.transpose(-1, -2).contiguous().to(recurrent.dtype))
     else:
+        mixed = x[:, :2560].contiguous()
         packed = causal_conv1d_update(
             mixed, conv, w.conv, conv_state_indices=b.slots, query_start_loc=b.starts,
             num_accepted_tokens=b.accepted, max_query_len=b.width, activation="silu",
@@ -288,5 +296,8 @@ def forward(s: State, b: Batch):
         return target[:, None]
     # A rejected proposal can never become output. Its KV is overwritten on the next step.
     tokens, last = verify(b.ids.view(-1, b.width), target)
+    if b.capture is not None and s.rank == 0:
+        b.capture.verified = torch.npu.ExternalEvent()
+        b.capture.verified.record()
     propose(s, b, hidden, target, last)
     return tokens

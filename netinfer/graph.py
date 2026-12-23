@@ -12,6 +12,7 @@ class DecodeGraph:
         self.size = size
         self.width = width or state.width
         self.tasks = []
+        self.verified = None
         self.workspaces = workspaces if workspaces is not None else {}
         self.update_stream = update_stream
         sample = Step(False, tuple(Row(j + 1, 0, [42]) for j in range(size)), self.width)
@@ -22,6 +23,12 @@ class DecodeGraph:
             forward(state, Batch(state, sample, self.inputs))
         with torch.npu.graph(self.graph, stream=stream, pool=pool):
             self.result = forward(state, Batch(state, sample, self.inputs, self))
+
+        if self.verified is not None:
+            self.fence = torch.npu.NPUGraph()
+            with torch.npu.graph(self.fence, stream=self.update_stream, pool=pool):
+                self.verified.wait(self.update_stream)
+                self.verified.reset(self.update_stream)
 
     @staticmethod
     def identity(s, forward):
@@ -65,6 +72,11 @@ class DecodeGraph:
                 npu.npu_fused_infer_attention_score.out(**args)
                 torch.npu.graph_task_update_end(self.update_stream)
                 event.record(self.update_stream)
+            # Hand verified tokens to the scheduler while the last draft is
+            # computed. The next graph and all KV writes stay on the main stream.
+            if self.verified is not None:
+                self.fence.replay()
+                return self.result[:len(step.rows)].cpu()
         return self.result[:len(step.rows)]
 
 

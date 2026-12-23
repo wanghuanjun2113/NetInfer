@@ -195,3 +195,34 @@ def decode_gdn(x, w, conv, state, slots, log, past, accepted, width, block=64):
     y = x.new_empty((len(slots) * width, 12, 128))
     _replay_verify[(128 // block, 12, len(slots))](qkv, gates, state, slots, log, past, y, width, log.shape[-2], block)
     return y
+
+
+@triton.jit(do_not_specialize=["n"])
+def _conv(X, WEIGHT, HISTORY, OUT, n, T: tl.constexpr):
+    tile, h = tl.program_id(0), tl.program_id(1)
+    t = tile * T + tl.arange(0, T)[:, None]
+    d = h * 128 + tl.arange(0, 128)[None, :]
+    x = tl.load(X + t * 4128 + d)
+    p = tl.arange(0, 3)[:, None]
+    if tile == 0:
+        old = tl.load(HISTORY + p * 2560 + d)
+    else:
+        old = tl.load(X + (tile * T - 3 + p) * 4128 + d)
+    buf = tl.zeros((T + 3, 128), tl.bfloat16)
+    buf = insert_slice(buf, old, (0, 0), (3, 128), (1, 1))
+    buf = insert_slice(buf, x, (3, 0), (T, 128), (1, 1))
+    y = tl.zeros((T, 128), tl.float32)
+    for k in tl.static_range(4):
+        window = extract_slice(buf, (k, 0), (T, 128), (1, 1))
+        y += window.to(tl.float32) * tl.load(WEIGHT + k * 2560 + d).to(tl.float32)
+    off = (h * n + t) * 128 + tl.arange(0, 128)[None, :]
+    tl.store(OUT + off, y * tl.sigmoid(y))
+
+
+def prefill_conv(x, w, history):
+    tile = 64
+    n = len(x)
+    out = x.new_empty((20, n, 128))
+    _conv[(n // tile, 20)](x, w.conv, history, out, n, tile)
+    history.copy_(x[-3:, :2560])
+    return out

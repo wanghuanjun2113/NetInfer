@@ -176,3 +176,22 @@ class TestDevice(unittest.TestCase):
             self.assertGreater(cos.min().item(), .98)
             start += count
             accepted = count
+
+    def test_prefill_continuation_matches_mixed_rows(self):
+        s = self.s
+        w = Delta(torch.randn(4, 2560).bfloat16().npu(), torch.full((12,), -2.).npu(),
+                  torch.zeros(12).npu(), torch.ones(128).bfloat16().npu())
+        x = torch.randn(320, 4128).bfloat16().npu()
+
+        def run(rows, values):
+            step = Step(True, rows)
+            s.admit(step)
+            return delta(values, w, s, Batch(s, step), 0).cpu()
+
+        whole = run((Row(1, 0, [2] * 256, (7, 1)), Row(2, 0, [2] * 64, (2,))), x)
+        s.conv[0, 3].fill_(torch.nan)
+        a = run((Row(3, 0, [2] * 128, (9, 10)),), x[:128])
+        b = run((Row(3, 128, [2] * 128),), x[128:256])
+        torch.testing.assert_close(torch.cat([a, b]), whole[:256], rtol=.01, atol=.001)
+        torch.testing.assert_close(s.ssm[0, 3].cpu(), s.ssm[0, 1].cpu(), rtol=.001, atol=.0001)
+        self.assertTrue(torch.equal(s.conv[0, 3, :3].cpu(), s.conv[0, 1, :3].cpu()))
