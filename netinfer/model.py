@@ -14,6 +14,7 @@ from fla_npu.ops.ascendc import (
 )
 
 from . import PAGE, TP, VOCAB, kernels
+from .native import reduce
 from .state import Batch, State, half_batches, verify
 from .weights import Delta, Layer, Matrix
 
@@ -77,11 +78,6 @@ def norm_quant(x, residual, weight, separate=False):
         return q, scale, residual
     q, scale = npu.npu_dynamic_quant(y)
     return q, scale, residual
-
-
-def reduce(x):
-    dist.all_reduce(x)
-    return x
 
 
 def gather(x):

@@ -1,12 +1,45 @@
-"""Optional, fixed-layout W8 projections for the prefill pipeline's main stream."""
+"""Stream-local TP4 sums and optional fixed-layout W8 prefill projections."""
 
 import ctypes as ct
+from functools import lru_cache
 from pathlib import Path
 
 import torch
+import torch.distributed as dist
 import torch_npu as npu
 
 LIBRARY = Path(__file__).with_name("w8.so")
+
+
+@lru_cache(maxsize=1)
+def _world(group):
+    """Borrow the worker's live AIV communicator. The process group owns it."""
+    lib = ct.CDLL("libhccl.so")
+    ptr = ct.c_void_p
+    lib.HcclCommGetHandleWithName.argtypes = [ct.c_char_p, ct.POINTER(ptr)]
+    lib.HcclGetRankSize.argtypes = lib.HcclGetRankId.argtypes = [ptr, ct.POINTER(ct.c_uint32)]
+    lib.HcclAllReduce.argtypes = [ptr, ptr, ct.c_uint64, ct.c_int, ct.c_int, ptr, ptr]
+    rank = dist.get_rank(group)
+    name = group._get_backend(torch.device("npu")).get_hccl_comm_name(rank)
+    handle = ptr()
+    size, local = ct.c_uint32(), ct.c_uint32()
+    if (lib.HcclCommGetHandleWithName(name.encode(), ct.byref(handle)) or not handle.value
+            or lib.HcclGetRankSize(handle, ct.byref(size)) or lib.HcclGetRankId(handle, ct.byref(local))
+            or size.value != 4 or local.value != rank or rank != torch.npu.current_device()):
+        raise RuntimeError("expected the worker's TP4 HCCL group")
+    return lib.HcclAllReduce, handle
+
+
+def reduce(x):
+    """In-place BF16 sum on the stream that produces and consumes the row."""
+    if x.dtype != torch.bfloat16 or x.device.type != "npu" or not x.is_contiguous():
+        raise ValueError("TP4 sum requires contiguous BF16 device rows")
+    op, handle = _world(dist.group.WORLD)
+    # hccl_types.h: HCCL_DATA_TYPE_BFP16 = 11, HCCL_REDUCE_SUM = 0.
+    rc = op(x.data_ptr(), x.data_ptr(), x.numel(), 11, 0, handle, torch.npu.current_stream()._as_parameter_)
+    if rc:
+        raise RuntimeError(f"HcclAllReduce failed ({rc})")
+    return x
 
 
 def prefill_backend(weights):
