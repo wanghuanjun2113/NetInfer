@@ -62,7 +62,7 @@ class DecodeGraph:
     def replay(self, state, forward, step):
         if self.identity(state, forward) != self.signature:
             raise RuntimeError("resident model changed after graph capture")
-        self.inputs.copy_(decode_input(step), non_blocking=True)
+        self.inputs.copy_(decode_input(step, pinned=True), non_blocking=True)
         positions = [r.start for r in step.rows]
         lengths = {off: [pos + off for pos in positions] for off in range(1, self.width + 1)}
         # Rank 0 can return before the previous MTP tail completes. Do not

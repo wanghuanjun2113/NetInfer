@@ -43,9 +43,9 @@ class State:
             self.table[row.slot, :len(row.pages)].copy_(torch.tensor(row.pages, dtype=torch.int32), non_blocking=True)
 
 
-def decode_input(step: Step) -> torch.Tensor:
+def decode_input(step: Step, *, pinned=False) -> torch.Tensor:
     rows = [(r.slot, r.start, r.ids[0], r.accepted) for r in step.rows]
-    return torch.tensor(rows, dtype=torch.int32).T.contiguous()
+    return torch.tensor(list(zip(*rows)), dtype=torch.int32, pin_memory=pinned)
 
 
 class Batch:
