@@ -71,7 +71,7 @@ def probe(run):
 def worker(rank, port, config, channel):
     import torch
     import torch.distributed as dist
-    import torch_npu  # noqa: F401
+    import torch_npu
 
     try:
         torch.set_num_threads(1)
@@ -93,6 +93,12 @@ def worker(rank, port, config, channel):
             torch.npu.empty_cache()
             print(f"rank={rank} device={device} weights={time.monotonic()-start:.2f}s", flush=True)
             state = State(rank, weights, config.pages, config.drafts)
+            # Run prefill transfers on a separate HOST-mode group, leaving the
+            # default AIV group for small, latency-sensitive decode collectives.
+            opts = torch_npu._C._distributed_c10d.ProcessGroupHCCL.Options()
+            opts.hccl_config = {"hccl_op_expansion_mode": 1}
+            state.prefill_group = dist.new_group(backend="hccl", pg_options=opts)
+            state.transfer = torch.npu.Stream()
             channel.send(("ok", None))
             active = staged = None
             while True:
