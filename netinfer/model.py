@@ -1,5 +1,7 @@
 """Replaceable forward path. Persistent tensors are owned by State, never this module."""
 
+from copy import copy
+
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
@@ -18,7 +20,7 @@ from .native import reduce
 from .state import Batch, State, half_batches, verify
 from .weights import Delta, Layer, Matrix
 
-ABI = 7
+ABI = 9
 SHARD = VOCAB // TP
 
 
@@ -144,14 +146,19 @@ def delta(x, w: Delta, s: State, b: Batch, i: int, scales=(None, None)):
     return kernels.norm_gate(out, x, w.norm)
 
 
-def full(x, w, s: State, b: Batch, i: int, scales=(None, None)):
+def full(x, w, s: State, b: Batch, i: int, scales=(None, None), prompt_kv=None):
     draft_prompt = i == 16 and b.prefill
     last_only = draft_prompt and not b.padded
     cold = b.cold and not last_only
-    q, k, v, gate = kernels.qkv(x, w, b.trig, *scales, b.locations, s.kv[i], dense=cold)
+    if prompt_kv is None:
+        q, k, v, gate = kernels.qkv(x, w, b.trig, *scales, b.locations, s.kv[i], dense=cold)
+    else:
+        q, _, _, gate = kernels.qkv(x, w, b.trig.index_select(0, b.last))
+        k, v = s.kv[i]
+        kernels.store_prompt_kv(prompt_kv, w.k, b.trig, b.locations, k, v)
     # The one-layer MTP needs K/V for all positions, but only the last query
     # of each prefill row is consumed. Keep absolute RoPE and full history.
-    if last_only:
+    if last_only and prompt_kv is None:
         q = q.index_select(0, b.last)
         gate = gate.index_select(0, b.last)
     causal = (b.prefill or b.width > 1) and not last_only
@@ -175,7 +182,6 @@ def full(x, w, s: State, b: Batch, i: int, scales=(None, None)):
 def layer(x, residual, w: Layer, s: State, b: Batch, i: int, sp=None):
     gdn = isinstance(w.attention, Delta)
     stream = s.transfer if not b.prefill and s.width > 1 else None
-    gate, down, proj = (28, 16, 20) if len(x) > 32 else (20, 10, 16)
     q, scale, residual = norm_quant(x, residual, w.before, gdn)
     # Fold W8 scales into the consumer where cheaper than the native epilogue.
     direct = not b.prefill and (not gdn or s.width > 1) and len(q) <= (32 if gdn else 128)
@@ -192,6 +198,11 @@ def layer(x, residual, w: Layer, s: State, b: Batch, i: int, sp=None):
         x = full(x, w.attention, s, b, i // 4, scales)
         if i == 64 and b.prefill:
             residual = residual.index_select(0, b.last)
+    return finish_layer(x, residual, w, s, b, i, sp, stream)
+
+
+def finish_layer(x, residual, w, s, b, i, sp=None, stream=None):
+    gate, down, proj = (28, 16, 20) if len(x) > 32 else (20, 10, 16)
     small = not b.prefill and len(x) <= 128
     x = row(*npu.npu_dynamic_quant(x), w.output, sp, small, stream, w.gate_up, gate)
     q, scale, residual = norm_quant(x, residual, w.after)
@@ -224,27 +235,71 @@ def mtp(s, b, ids, hidden):
     return npu.npu_add_rms_norm(x, residual, w.norm)[0]
 
 
-def propose(s: State, b: Batch, hidden, target, last):
-    if b.prefill:
+def last_rows(s, chunks, count):
+    """Each of the two halves is partitioned over four ranks in sequence order."""
+    out = chunks[0].new_zeros((count, 5120))
+    for i in range(count):
+        segment = (i + 1) * (2 * TP // count) - 1
+        if segment % TP == s.rank:
+            out[i].copy_(chunks[segment // TP][-1])
+    return reduce(out)
+
+
+def segment_mtp(s, batch, embeddings, hidden, target):
+    """Process only local prompt rows. Exchange K/V, not the complete hidden state."""
+    b = copy(batch)
+    n, size = len(b.ids), len(b.ids) // (2 * TP)
+    draft = s.weights.draft
+    w = draft.layer
+    # The next token is local except at the right edge of each of the eight segments.
+    boundary = b.ids.view(2 * TP, size)[:, 0].roll(-1)
+    segment = b.last // size
+    boundary.index_copy_(0, segment, torch.where(b.future < 0, target, b.future))
+    edge = embed(s, boundary)
+    r = s.rank
+    shifted = torch.cat((embeddings[0][1:], edge[r:r+1], embeddings[1][1:], edge[TP+r:TP+r+1]))
+    e = npu.npu_rms_norm(shifted, draft.embedding_norm)[0]
+    h = npu.npu_rms_norm(hidden, draft.hidden_norm)[0]
+    local = linear(torch.cat((e, h), dim=-1), draft.prompt_fc)
+    last = last_rows(s, local.chunk(2), len(b.rows))
+    q, scale, _ = norm_quant(local, None, w.before)
+    source = matmul(q, scale, draft.prompt_kv).view(-1, TP, 512).transpose(0, 1).contiguous()
+    kv = torch.empty_like(source)
+    dist.all_to_all_single(kv, source, group=s.prefill_group)
+    # AllToAll receives the first and second half together from each source rank.
+    b.trig = b.trig.view(2, TP, size, 64).transpose(0, 1).reshape(n, 64)
+    b.locations = b.locations.view(2, TP, size).transpose(0, 1).reshape(n)
+    b.last = (2 * (segment % TP) + segment // TP + 1) * size - 1
+    q, scale, _ = norm_quant(last, None, w.before)
+    # Keep the channel-then-row scaling of a large prefill GEMM on the few final queries.
+    accum = npu.npu_quant_matmul(q, w.project.w, w.project.scale, output_dtype=torch.int32)
+    x = ((accum.float() * w.project.scale.float()) * scale[:, None]).bfloat16()
+    attended = full(x, w.attention, s, b, 16, prompt_kv=kv.view(n, 512))
+    x, residual = finish_layer(attended, last, w, s, b, 64)
+    return npu.npu_add_rms_norm(x, residual, draft.norm)[0]
+
+
+def propose(s: State, b: Batch, hidden, target, last, parts=None):
+    if parts is not None:
+        h = segment_mtp(s, b, *parts, target)
+    elif b.prefill:
         # Shift inside each request. At a chunk boundary use the known prompt continuation.
         ids = b.ids.roll(-1)
         ids.index_copy_(0, b.last, torch.where(b.future < 0, target, b.future))
+        h = mtp(s, b, ids, hidden)
     else:
-        ids = target
-    h = mtp(s, b, ids, hidden)
-    if not b.prefill:
-        h = h.index_select(0, last)
+        h = mtp(s, b, target, hidden).index_select(0, last)
     if s.width > 2:
         s.hidden.index_copy_(0, b.slots.long(), h)
     s.draft.index_copy_(0, b.slots.long(), greedy(s, h, draft=True)[:, None])
 
 
-def schedule_exchange(s, out, residual, weight, last=False, split=False):
+def schedule_exchange(s, out, residual, weight, last=False, split=False, compact=False):
     comm = s.transfer
     # Allocate the return buffers on their consuming stream. Retain the source
     # until this stream waits for the transfer, rather than accumulating deferred frees.
     if last:
-        tensors = (torch.empty_like(out),)
+        tensors = (out.new_empty((len(out) // TP, 5120)) if compact else torch.empty_like(out),)
     else:
         tensors = out.new_empty(out.shape, dtype=torch.int8), out.new_empty(out.shape[0], dtype=torch.float32)
     comm.wait_stream(torch.npu.current_stream())
@@ -252,7 +307,10 @@ def schedule_exchange(s, out, residual, weight, last=False, split=False):
         local = scatter_sum(out, s.prefill_group)
         if last:
             h = npu.npu_add_rms_norm(local, residual, weight)[0]
-            dist.all_gather_into_tensor(tensors[0], h, group=s.prefill_group)
+            if compact:
+                tensors[0].copy_(h)
+            else:
+                dist.all_gather_into_tensor(tensors[0], h, group=s.prefill_group)
             residual = None
         else:
             q, sc, residual = norm_quant(local, residual, weight, split)
@@ -274,7 +332,7 @@ def align_rows(x):
     return F.pad(x, (0, 0, 0, padding)) if padding else x
 
 
-def pipeline(s, batch):
+def pipeline(s, batch, compact=False):
     """Data flow per half: TP GEMM -> RS -> local residual/quant -> AG -> next TP GEMM."""
     halves = batch.halves or half_batches(s, batch)
     layers = s.weights.layers
@@ -287,6 +345,9 @@ def pipeline(s, batch):
         items.append(schedule_exchange(s, align_rows(embedding), None, layers[0].before))
         del embedding
 
+    if compact:
+        # The first residual is exactly the local, unnormalized word embedding.
+        embeddings = tuple(item[2] for item in items)
     for i, w in enumerate(layers):
         # Main stream preserves GDN state and KV order even for a cut inside a request.
         for j, b in enumerate(halves):
@@ -313,8 +374,11 @@ def pipeline(s, batch):
                 x = npu.npu_swiglu(mm(*quant, w.gate_up))
             del quant
             out = mm(*npu.npu_dynamic_quant(x), w.down)
-            items[j] = schedule_exchange(s, out, residual, gamma, last, split)
+            items[j] = schedule_exchange(s, out, residual, gamma, last, split, compact)
             del out, x
+    if compact:
+        hidden = tuple(wait_exchange(item)[0][0] for item in items)
+        return last_rows(s, hidden, len(batch.rows)), (embeddings, torch.cat(hidden))
     return torch.cat([wait_exchange(item)[0][0][:len(b.ids)] for item, b in zip(items, halves, strict=True)])
 
 
@@ -329,8 +393,13 @@ def forward(s: State, b: Batch):
             ids.append(greedy(s, h, draft=True))
         b.ids = torch.stack(ids, dim=1).flatten()
     n = b.ids.numel()
+    parts = None
     if b.prefill and (b.halves or n >= 6144 or (n >= 4096 and n % 256 == 0)):
-        hidden = pipeline(s, b)
+        # Only captured equal-length prompts end on all the required rank boundaries.
+        if s.width > 1 and b.halves and not b.padded and len(b.rows) in (1, 2, 4):
+            hidden, parts = pipeline(s, b, compact=True)
+        else:
+            hidden = pipeline(s, b)
     else:
         sp = b.prefill and n >= 2048 and n % TP == 0
         x, residual = embed(s, b.ids, sp), None
@@ -339,7 +408,7 @@ def forward(s: State, b: Batch):
         hidden = npu.npu_add_rms_norm(x, residual, s.weights.norm)[0]
         if sp:
             hidden = gather(hidden).flatten(0, 1)
-    target = greedy(s, hidden.index_select(0, b.last) if b.prefill else hidden)
+    target = greedy(s, hidden.index_select(0, b.last) if b.prefill and parts is None else hidden)
     if s.width == 1:
         return target[:, None]
     if b.prefill:
@@ -349,7 +418,7 @@ def forward(s: State, b: Batch):
     if b.capture is not None and s.rank == 0:
         b.capture.verified = torch.npu.ExternalEvent()
         b.capture.verified.record()
-    propose(s, b, hidden, target, last)
+    propose(s, b, hidden, target, last, parts)
     if not b.prefill and s.transfer is not None:
         torch.npu.current_stream().wait_stream(s.transfer)
     return tokens

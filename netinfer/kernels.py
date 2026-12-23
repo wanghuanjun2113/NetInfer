@@ -5,7 +5,45 @@ import triton
 import triton.language as tl
 from triton.language.extra.cann.extension import extract_slice, insert_slice
 
-ABI = 7
+ABI = 9
+
+
+@triton.jit
+def _rotate(x, gamma, angles, R: tl.constexpr):
+    inv = (1. / tl.sqrt(tl.sum(x * x, axis=1) / 256. + 1.e-6))[:, None]
+    y = x * inv * gamma.to(tl.float32)
+    u = extract_slice(y, (0, 0), (R, 32), (1, 1))
+    v = extract_slice(y, (0, 32), (R, 32), (1, 1))
+    cos = tl.load(angles + tl.arange(0, 32)[None, :]).to(tl.float32)
+    sin = tl.load(angles + 32 + tl.arange(0, 32)[None, :]).to(tl.float32)
+    y = insert_slice(y, u * cos - v * sin, (0, 0), (R, 32), (1, 1))
+    return insert_slice(y, u * sin + v * cos, (0, 32), (R, 32), (1, 1))
+
+
+@triton.jit
+def _store_pair(K, V, pos, key, value):
+    base = (pos // 128) * 32768 + (pos % 128) * 16
+    addr = base + tl.arange(0, 16)[:, None] * 2048 + tl.arange(0, 16)[None, :]
+    tl.store(K + addr, key.reshape(16, 16))
+    tl.store(V + addr, value.reshape(16, 16))
+
+
+@triton.jit
+def _prompt_kv(X, KW, ROT, LOC, K, V):
+    row = tl.program_id(0) * 8
+    t = row + tl.arange(0, 8)[:, None]
+    d = tl.arange(0, 256)
+    key = tl.load(X + t * 512 + d[None, :]).to(tl.float32)
+    value = tl.load(X + t * 512 + 256 + d[None, :])
+    rotated = _rotate(key, tl.load(KW + d)[None, :], ROT + t * 64, 8)
+    for j in tl.static_range(8):
+        k = extract_slice(rotated, (j, 0), (1, 256), (1, 1))
+        v = extract_slice(value, (j, 0), (1, 256), (1, 1))
+        _store_pair(K, V, tl.load(LOC + row + j).to(tl.int32), k, v)
+
+
+def store_prompt_kv(x, weight, angles, positions, k, v):
+    _prompt_kv[(len(x) // 8,)](x, weight, angles, positions, k, v)
 
 
 @triton.jit
@@ -20,14 +58,7 @@ def _qkv(X, QW, KW, ROT, Q, K, V, G, SW, SA, LOC, KD, VD):
     d = tl.arange(0, 256)
     gamma = tl.broadcast_to(tl.load(QW + d)[None, :], (7, 256))
     gamma = insert_slice(gamma, tl.load(KW + d)[None, :], (6, 0), (1, 256), (1, 1))
-    inv = (1. / tl.sqrt(tl.sum(x * x, axis=1) / 256. + 1.e-6))[:, None]
-    y = x * inv * gamma.to(tl.float32)
-    u = extract_slice(y, (0, 0), (7, 32), (1, 1))
-    v = extract_slice(y, (0, 32), (7, 32), (1, 1))
-    cos = tl.load(ROT + t * 64 + tl.arange(0, 32)).to(tl.float32)[None, :]
-    sin = tl.load(ROT + t * 64 + 32 + tl.arange(0, 32)).to(tl.float32)[None, :]
-    y = insert_slice(y, u * cos - v * sin, (0, 0), (7, 32), (1, 1))
-    y = insert_slice(y, u * sin + v * cos, (0, 32), (7, 32), (1, 1))
+    y = _rotate(x, gamma, ROT + t * 64, 7)
     q = t * 1536 + tl.arange(0, 1536)
     key = extract_slice(y, (6, 0), (1, 256), (1, 1))
     value = extract_slice(other, (6, 0), (1, 256), (1, 1))
@@ -36,10 +67,7 @@ def _qkv(X, QW, KW, ROT, Q, K, V, G, SW, SA, LOC, KD, VD):
     if LOC is not None:
         # Store the 16 feature groups directly into one physical 128-token page.
         pos = tl.load(LOC + t).to(tl.int32)
-        base = (pos // 128) * 32768 + (pos % 128) * 16
-        addr = base + tl.arange(0, 16)[:, None] * 2048 + tl.arange(0, 16)[None, :]
-        tl.store(K + addr, key.reshape(16, 16))
-        tl.store(V + addr, value.reshape(16, 16))
+        _store_pair(K, V, pos, key, value)
     if KD is not None:
         tl.store(KD + t * 256 + d, key.reshape(256))
         tl.store(VD + t * 256 + d, value.reshape(256))

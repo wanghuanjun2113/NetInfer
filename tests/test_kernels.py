@@ -42,6 +42,17 @@ class KernelTest(unittest.TestCase):
                 want = torch.cat([u * cos - d * sin, d * cos + u * sin, tail], -1)
                 self.check(got, want.bfloat16())
 
+    def test_prompt_kv_matches_dense_projection(self):
+        x = torch.randn(24, 3584).bfloat16().to(self.device)
+        gamma = torch.randn(256).bfloat16().to(self.device)
+        trig = torch.randn(24, 64).bfloat16().to(self.device)
+        slots = torch.randperm(384)[:24].to(self.device)
+        cache = torch.randn(2, 3, 1, 16, 128, 16).bfloat16().to(self.device)
+        reference = cache.clone()
+        kernels.qkv(x, Full(gamma, gamma), trig, locations=slots, cache=reference)
+        kernels.store_prompt_kv(x[:, -512:].contiguous(), gamma, trig, slots, *cache)
+        self.assertTrue(torch.equal(cache.cpu(), reference.cpu()))
+
     def test_gdn_gate(self):
         for n in [1, 7, 65, 129]:
             proj = torch.randn(n, 4128).bfloat16()

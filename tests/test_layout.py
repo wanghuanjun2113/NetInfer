@@ -28,6 +28,14 @@ class TestLayout(unittest.TestCase):
             self.assertEqual(k[0], 2048 + rank * 512)
             self.assertEqual(v[0], 4096 + rank * 1536)
 
+    def test_prompt_kv_order_for_all_to_all(self):
+        k = torch.arange(1024 * 8).view(1024, 8)
+        v = k + 12345
+        both = pair_channels(k, v, block=256).view(4, 2, 256, 8)
+        for rank in range(4):
+            self.assertTrue(torch.equal(both[rank, 0], shard(k, rank)))
+            self.assertTrue(torch.equal(both[rank, 1], shard(v, rank)))
+
     def test_pair_channels_uses_same_permutation_for_scales_and_weights(self):
         ids = torch.arange(8704)
         x = ids[:, None].expand(-1, 3)

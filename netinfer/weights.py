@@ -70,6 +70,8 @@ class Draft(NamedTuple):
     layer: Layer
     norm: torch.Tensor
     head: Matrix
+    prompt_fc: Matrix | None = None
+    prompt_kv: Matrix | None = None
 
 
 class Weights(NamedTuple):
@@ -80,9 +82,9 @@ class Weights(NamedTuple):
     draft: Draft | None
 
 
-def pair_channels(gate, up):
-    """Pair 128 gate channels with the same 128 up channels, for weights and scales."""
-    return torch.stack([t.unflatten(0, (-1, 128)) for t in (gate, up)], dim=1).flatten(0, 2)
+def pair_channels(left, right, block=128):
+    """Interleave gate/up tiles or the K/V channels owned by each peer."""
+    return torch.stack([t.unflatten(0, (-1, block)) for t in (left, right)], dim=1).flatten(0, 2)
 
 
 def load(path: Path, rank: int, drafts: int, *, pair_gate=False) -> Weights:
@@ -98,16 +100,19 @@ def load(path: Path, rank: int, drafts: int, *, pair_gate=False) -> Weights:
         def norm(key):
             return (1 + get(key + ".weight")).npu()
 
-        def linear(*keys, row=False, paired=False):
+        def linear(*keys, row=False, paired=False, replicate=False):
             weights, scales = [], []
             for key in keys:
                 w, scale = get(key + ".weight"), get(key + ".weight_scale").flatten()
                 if w.dtype != torch.int8 or get(key + ".weight_offset").count_nonzero():
                     raise ValueError(f"expected symmetric W8 weights at {key}")
                 parts = (2048, 2048, 6144) if key.endswith(".in_proj_qkv") else None
-                weights.append(shard(w, rank, dim=int(row), parts=parts))
-                scales.append(scale if row else shard(scale, rank, parts=parts))
-            if paired:
+                weights.append(w if replicate else shard(w, rank, dim=int(row), parts=parts))
+                scales.append(scale if row or replicate else shard(scale, rank, parts=parts))
+            if replicate and len(keys) == 2:
+                # All-to-all sends each peer its own 256 K and 256 V channels.
+                w, s = pair_channels(*weights, block=256), pair_channels(*scales, block=256)
+            elif paired:
                 w, s = pair_channels(*weights), pair_channels(*scales)
             else:
                 w, s = torch.cat(weights), torch.cat(scales)
@@ -149,6 +154,9 @@ def load(path: Path, rank: int, drafts: int, *, pair_gate=False) -> Weights:
             # This approximation is only used to propose tokens. Verification keeps the original BF16 head.
             q, scales = torch_npu.npu_dynamic_quant(head)
             draft_head = Matrix(torch_npu.npu_format_cast(q.T.contiguous(), 29), scales.bfloat16())
+            attn = "mtp.layers.0.self_attn."
             mtp = Draft(norm("mtp.pre_fc_norm_embedding"), norm("mtp.pre_fc_norm_hidden"),
-                        linear("mtp.fc"), layer("mtp.layers.0.", True), norm("mtp.norm"), draft_head)
+                        linear("mtp.fc"), layer("mtp.layers.0.", True), norm("mtp.norm"), draft_head,
+                        linear("mtp.fc", replicate=True),
+                        linear(attn + "k_proj", attn + "v_proj", replicate=True))
         return Weights(emb, layers, norm(root + "norm"), torch_npu.npu_format_cast(head, 29), mtp)
