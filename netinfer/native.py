@@ -6,13 +6,14 @@ from pathlib import Path
 import torch
 import torch_npu as npu
 
+LIBRARY = Path(__file__).with_name("w8.so")
+
 
 def prefill_backend(weights):
-    path = Path(__file__).with_name("w8.so")
-    if not path.is_file():
+    if not LIBRARY.is_file():
         return None
-    lib = ct.CDLL(str(path))
-    gemm = lib.netinfer_w8
+    lib = ct.CDLL(str(LIBRARY))
+    gemm = lib.netinfer_w8_v2
     gemm.argtypes = [ct.c_int] + [ct.c_uint32]*3 + [ct.c_void_p]*6 + [ct.c_size_t, ct.c_uint64, ct.c_void_p]
     gemm.restype = ct.c_int
     sync = ct.c_void_p()
@@ -31,14 +32,17 @@ def prefill_backend(weights):
                 raise ValueError("expected an aligned NZ W8 weight")
             scales[id(matrix)] = matrix.scale.float()
 
-    def apply(q, scale, matrix):
+    def apply(q, scale, matrix, *, gate=False):
         w = matrix.w
         m, k = q.shape
         if (q.dtype != torch.int8 or k != w.shape[0] or not q.is_contiguous() or not scale.is_contiguous()
                 or scale.dtype != torch.float32 or scale.numel() != m):
             raise ValueError("invalid W8A8 activation layout")
-        out = q.new_empty((m, w.shape[1]), dtype=torch.bfloat16)
-        rc = gemm(int(w.stride(0) == 1), m, w.shape[1], k, q.data_ptr(), w.data_ptr(),
+        if gate != matrix.paired or (gate and (w.shape != (5120, 8704) or w.stride(0) != 1)):
+            raise ValueError("incompatible gate projection layout")
+        layout = 2 if gate else int(w.stride(0) == 1)
+        out = q.new_empty((m, 4352 if gate else w.shape[1]), dtype=torch.bfloat16)
+        rc = gemm(layout, m, w.shape[1], k, q.data_ptr(), w.data_ptr(),
                   scales[id(matrix)].data_ptr(), scale.data_ptr(), out.data_ptr(), workspace.data_ptr(),
                   workspace.numel(), sync.value, torch.npu.current_stream()._as_parameter_)
         if rc:

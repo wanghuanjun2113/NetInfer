@@ -5,7 +5,7 @@ import triton
 import triton.language as tl
 from triton.language.extra.cann.extension import extract_slice, insert_slice
 
-ABI = 3
+ABI = 4
 
 
 @triton.jit
@@ -127,17 +127,19 @@ def norm_gate(x, projection, weight, sw=None, sa=None, tail=None):
 
 
 @triton.jit
-def _swiglu(X, Y, S, W, A):
+def _swiglu(X, Y, S, W, A, PAIRED: tl.constexpr):
     row = tl.program_id(0)
     col = tl.arange(0, 4352)
-    gate = tl.load(X + row * 8704 + col).to(tl.float32)
-    up = tl.load(X + row * 8704 + 4352 + col).to(tl.float32)
+    g = col // 128 * 256 + col % 128 if PAIRED else col
+    u = g + 128 if PAIRED else col + 4352
+    gate = tl.load(X + row * 8704 + g).to(tl.float32)
+    up = tl.load(X + row * 8704 + u).to(tl.float32)
     if W is not None:
         # For small-M quantized GEMM the scales are multiplied before
         # applying them to the accumulator. Rounding here affects token ties.
         act = tl.load(A + row)
-        gate = (gate * (tl.load(W + col).to(tl.float32) * act)).to(tl.bfloat16).to(tl.float32)
-        up = (up * (tl.load(W + col + 4352).to(tl.float32) * act)).to(tl.bfloat16).to(tl.float32)
+        gate = (gate * (tl.load(W + g).to(tl.float32) * act)).to(tl.bfloat16).to(tl.float32)
+        up = (up * (tl.load(W + u).to(tl.float32) * act)).to(tl.bfloat16).to(tl.float32)
     value = (gate * tl.sigmoid(gate) * up).to(tl.bfloat16).to(tl.float32)
     amax = tl.max(tl.abs(value), axis=0)
     scale = amax / 127.
@@ -146,11 +148,11 @@ def _swiglu(X, Y, S, W, A):
     tl.store(S + row, scale)
 
 
-def swiglu(x, weight=None, activation=None):
+def swiglu(x, weight=None, activation=None, *, paired=False):
     # The packaged SwiGLU + quant op accepts at most 8192 input columns.
     y = x.new_empty((x.shape[0], 4352), dtype=torch.int8)
     scale = x.new_empty((x.shape[0],), dtype=torch.float32)
-    _swiglu[(x.shape[0],)](x, y, scale, weight, activation)
+    _swiglu[(x.shape[0],)](x, y, scale, weight, activation, paired)
     return y, scale
 
 

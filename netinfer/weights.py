@@ -38,6 +38,7 @@ def shard(x: torch.Tensor, rank: int, dim=0, parts=None):
 class Matrix(NamedTuple):
     w: torch.Tensor
     scale: torch.Tensor
+    paired: bool = False
 
 
 class Delta(NamedTuple):
@@ -79,7 +80,12 @@ class Weights(NamedTuple):
     draft: Draft | None
 
 
-def load(path: Path, rank: int, drafts: int) -> Weights:
+def pair_channels(gate, up):
+    """Pair 128 gate channels with the same 128 up channels, for weights and scales."""
+    return torch.stack([t.unflatten(0, (-1, 128)) for t in (gate, up)], dim=1).flatten(0, 2)
+
+
+def load(path: Path, rank: int, drafts: int, *, pair_gate=False) -> Weights:
     import torch_npu
 
     index = json.loads((path / "quant_model_weights.safetensors.index.json").read_bytes())["weight_map"]
@@ -92,7 +98,7 @@ def load(path: Path, rank: int, drafts: int) -> Weights:
         def norm(key):
             return (1 + get(key + ".weight")).npu()
 
-        def linear(*keys, row=False):
+        def linear(*keys, row=False, paired=False):
             weights, scales = [], []
             for key in keys:
                 w, scale = get(key + ".weight"), get(key + ".weight_scale").flatten()
@@ -101,7 +107,10 @@ def load(path: Path, rank: int, drafts: int) -> Weights:
                 parts = (2048, 2048, 6144) if key.endswith(".in_proj_qkv") else None
                 weights.append(shard(w, rank, dim=int(row), parts=parts))
                 scales.append(scale if row else shard(scale, rank, parts=parts))
-            w, s = torch.cat(weights), torch.cat(scales)
+            if paired:
+                w, s = pair_channels(*weights), pair_channels(*scales)
+            else:
+                w, s = torch.cat(weights), torch.cat(scales)
             # Align the fused QKV/Z/B/A projection to an NZ tile.
             if pad := -w.shape[0] % 32:
                 w = torch.nn.functional.pad(w, (0, 0, 0, pad))
@@ -110,9 +119,9 @@ def load(path: Path, rank: int, drafts: int) -> Weights:
                 nz = torch_npu.npu_format_cast(w.npu().T.contiguous(), 29)
             else:
                 nz = torch_npu.npu_format_cast(w.npu(), 29).T
-            return Matrix(nz, s.bfloat16().npu())
+            return Matrix(nz, s.bfloat16().npu(), paired)
 
-        def layer(base, full):
+        def layer(base, full, paired=False):
             if full:
                 p = base + "self_attn."
                 project = linear(p + "q_proj", p + "k_proj", p + "v_proj")
@@ -128,12 +137,12 @@ def load(path: Path, rank: int, drafts: int) -> Weights:
                              get(p + "norm.weight").npu())
                 output = linear(p + "out_proj", row=True)
             return Layer(norm(base + "input_layernorm"), norm(base + "post_attention_layernorm"),
-                         project, attn, output, linear(base + "mlp.gate_proj", base + "mlp.up_proj"),
+                         project, attn, output, linear(base + "mlp.gate_proj", base + "mlp.up_proj", paired=paired),
                          linear(base + "mlp.down_proj", row=True))
 
         root = "model.language_model."
         emb = shard(get(root + "embed_tokens.weight"), rank).npu()
-        layers = tuple(layer(f"{root}layers.{i}.", i % 4 == 3) for i in range(64))
+        layers = tuple(layer(f"{root}layers.{i}.", i % 4 == 3, pair_gate) for i in range(64))
         head = shard(get("lm_head.weight"), rank).npu()
         mtp = None
         if drafts:

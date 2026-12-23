@@ -47,7 +47,7 @@ def stage(code):
         exec(compile(src, filename, "exec"), mod.__dict__)
         modules.append(mod)
     kernels, model = modules
-    if model.ABI != 3 or kernels.ABI != 3 or not callable(model.forward):
+    if model.ABI != 4 or kernels.ABI != 4 or not callable(model.forward):
         raise ValueError("incompatible model ABI")
     inspect.signature(model.forward).bind(None, None)
     model.kernels = kernels
@@ -85,13 +85,13 @@ def worker(rank, port, config, channel):
         dist.init_process_group("hccl", init_method=f"tcp://127.0.0.1:{port}", rank=rank,
                                 world_size=TP, timeout=timedelta(seconds=180))
         from .graph import Runner
-        from .native import prefill_backend
+        from .native import LIBRARY, prefill_backend
         from .state import State
         from .weights import load
 
         with torch.inference_mode():
             start = time.monotonic()
-            weights = load(config.model, rank, config.drafts)
+            weights = load(config.model, rank, config.drafts, pair_gate=LIBRARY.is_file())
             torch.npu.synchronize()
             torch.npu.empty_cache()
             print(f"rank={rank} device={device} weights={time.monotonic()-start:.2f}s", flush=True)

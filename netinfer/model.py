@@ -15,12 +15,16 @@ from . import PAGE, TP, VOCAB, kernels
 from .state import Batch, State, half_batches, verify
 from .weights import Delta, Layer, Matrix
 
-ABI = 3
+ABI = 4
 SHARD = VOCAB // TP
 
 
 def matmul(q, scale, w: Matrix):
-    return npu.npu_quant_matmul(q, w.w, w.scale, pertoken_scale=scale, output_dtype=torch.bfloat16)
+    out = npu.npu_quant_matmul(q, w.w, w.scale, pertoken_scale=scale, output_dtype=torch.bfloat16)
+    if w.paired:
+        # Eager CANN path uses contiguous gate and up halves.
+        out = out.view(len(q), 34, 2, 128).transpose(1, 2).reshape(len(q), 8704)
+    return out
 
 
 def linear(x, w):
@@ -191,7 +195,7 @@ def layer(x, residual, w: Layer, s: State, b: Batch, i: int, sp=None):
     q, scale, residual = norm_quant(x, residual, w.after)
     if small:
         acc = npu.npu_quant_matmul(q, w.gate_up.w, w.gate_up.scale, output_dtype=torch.int32)
-        ff = kernels.swiglu(acc, w.gate_up.scale, scale)
+        ff = kernels.swiglu(acc, w.gate_up.scale, scale, paired=w.gate_up.paired)
     else:
         x = column(q, scale, w.gate_up, sp)
         ff = npu.npu_dynamic_quant(npu.npu_swiglu(x)) if b.prefill else kernels.swiglu(x)
@@ -299,9 +303,12 @@ def pipeline(s, batch):
         for j in range(2):
             quant, residual = wait_exchange(items[j])
             items[j] = None
-            x = mm(*quant, w.gate_up)
+            if w.gate_up.paired and s.prefill_mm:
+                x = mm(*quant, w.gate_up, gate=True)
+            else:
+                x = npu.npu_swiglu(mm(*quant, w.gate_up))
             del quant
-            out = mm(*npu.npu_dynamic_quant(npu.npu_swiglu(x)), w.down)
+            out = mm(*npu.npu_dynamic_quant(x), w.down)
             items[j] = schedule_exchange(s, out, residual, gamma, last, split)
             del out, x
     return torch.cat([wait_exchange(item)[0][0][:len(b.ids)] for item, b in zip(items, halves, strict=True)])

@@ -132,19 +132,19 @@ class TestEndpoints(unittest.IsolatedAsyncioTestCase):
 
 class TestChanges(unittest.TestCase):
     def test_isolated(self):
-        good = b"ABI=3\ndef forward(*args):return kernels.k\n"
-        first, run = stage((b"ABI=3\nk=2", good))
-        second, new = stage((b"ABI=3\nk=3", good))
+        good = b"ABI=4\ndef forward(*args):return kernels.k\n"
+        first, run = stage((b"ABI=4\nk=2", good))
+        second, new = stage((b"ABI=4\nk=3", good))
         self.assertNotEqual(first, second)
         self.assertEqual((run(), new()), (2, 3))
         with self.assertRaises(ValueError):
-            stage((b"ABI=3", b"ABI=2"))
+            stage((b"ABI=4", b"ABI=3"))
         with self.assertRaises(ValueError):
-            stage((b"ABI=2", good))
+            stage((b"ABI=3", good))
         with self.assertRaises(SyntaxError):
             stage((b"", b"foo("))
         with self.assertRaises(TypeError):
-            stage((b"ABI=3", b"ABI=3\ndef forward():pass"))
+            stage((b"ABI=4", b"ABI=4\ndef forward():pass"))
         self.assertEqual(run(), 2)
 
     def test_probe_checks_fixed_output_not_fixed_steps(self):
@@ -175,7 +175,7 @@ class TestChanges(unittest.TestCase):
         self.assertEqual(calls, [(4, 1), (7, 4)])
 
     def test_no_partial_commit(self):
-        code = b"ABI=3\nk=1", b"ABI=3\ndef forward(s,b):return 1"
+        code = b"ABI=4\nk=1", b"ABI=4\ndef forward(s,b):return 1"
         digest, _ = stage(code)
         pool = Pool(Config(Path("/unused")))
         pool.reference = [7]
