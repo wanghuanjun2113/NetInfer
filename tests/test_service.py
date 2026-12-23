@@ -66,6 +66,7 @@ class TestEndpoints(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(chunks.pop()["usage"], {"prompt_tokens": 2, "completion_tokens": 4, "total_tokens": 6})
         choices = [c["choices"][0] for c in chunks]
         self.assertEqual([ch["token_ids"] for ch in choices], [[1], [2, 3], [2]])
+        self.assertEqual([ch.get("prompt_token_ids") for ch in choices], [[8, 9], None, None])
         self.assertEqual([ch["finish_reason"] for ch in choices], [None, None, "length"])
         self.assertEqual("".join(ch["text"] for ch in choices), Tokens().decode([1, 2, 3, 2]))
 

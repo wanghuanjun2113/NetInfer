@@ -138,6 +138,8 @@ class Service:
                     choice = dict(index=0, finish_reason=reason)
                     if want_ids:
                         choice["token_ids"] = ids
+                        if not chat and len(generated) == len(ids):
+                            choice["prompt_token_ids"] = r.prompt
                     if chat:
                         choice["delta"] = {"content": text}
                         if len(generated) == len(ids):
@@ -161,6 +163,8 @@ class Service:
         choice = dict(index=0, finish_reason=reason)
         if want_ids:
             choice["token_ids"] = generated
+            if not chat:
+                choice["prompt_token_ids"] = r.prompt
         if chat:
             choice["message"] = {"role": "assistant", "content": text}
         else:
