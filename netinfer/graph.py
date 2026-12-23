@@ -3,6 +3,7 @@
 import torch
 import torch_npu as npu
 
+from . import PAGE
 from .scheduler import Row, Step
 from .state import Batch, State, decode_input
 
@@ -64,6 +65,9 @@ class DecodeGraph:
         self.inputs.copy_(decode_input(step, self.size), non_blocking=True)
         positions = [r.start for r in step.rows] + [0] * (self.size - len(step.rows))
         lengths = {off: [pos + off for pos in positions] for off in range(1, self.width + 1)}
+        # Rank 0 can return before the previous MTP tail completes. Do not
+        # reuse its attention events until that tail has consumed them.
+        self.update_stream.wait_stream(torch.npu.current_stream())
         self.graph.replay()
         with torch.npu.stream(self.update_stream):
             for handle, event, args, offset in self.tasks:
@@ -80,10 +84,43 @@ class DecodeGraph:
         return self.result[:len(step.rows)]
 
 
+class PromptGraph:
+    """One cold 2K row, split in two. Both halves read the same live page table."""
+    length = 2048
+
+    def __init__(self, state, forward, stream, pool):
+        ids = [42] * self.length
+        sample = Step(True, (Row(1, 0, ids, tuple(range(self.length // PAGE))),))
+        torch.npu.synchronize()
+        state.admit(sample)
+        self.batch = b = Batch(state, sample)
+        b.halves = []
+        half = self.length // 2
+        for start in (0, half):
+            part = Batch(state, Step(True, (Row(1, start, ids[:half]),)))
+            part.ids = b.ids[start:start+half]
+            part.locations = b.locations[start:start+half]
+            part.slots, part.table, part.state_ids = b.slots, b.table, b.state_ids
+            b.halves.append(part)
+        self.graph = torch.npu.NPUGraph()
+        stream.wait_stream(torch.npu.current_stream())
+        with torch.npu.stream(stream):
+            forward(state, b)
+        with torch.npu.graph(self.graph, stream=stream, pool=pool):
+            self.result = forward(state, b)
+
+    def replay(self, batch):
+        for field in ("ids", "slots", "state_ids", "table", "locations", "future"):
+            getattr(self.batch, field).copy_(getattr(batch, field))
+        self.graph.replay()
+        return self.result
+
+
 class Runner:
     def __init__(self, state, forward, graphs, adaptive=False):
         self.state, self.forward = state, forward
         self.graphs = {}
+        self.prompt = None
         if graphs:
             state.table[:, 0] = state.scratch
             stream, update = torch.npu.Stream(), torch.npu.Stream()
@@ -94,13 +131,18 @@ class Runner:
                 for size in (16, 8, 4, 2, 1):
                     self.graphs[width, size] = DecodeGraph(state, forward, size, pool, stream, update, width,
                                                            workspaces)
+            if state.prefill_group is not None:
+                self.prompt = PromptGraph(state, forward, stream, pool)
             torch.npu.synchronize()
 
     def __call__(self, step):
         s = self.state
         if step.prefill:
             s.admit(step)
-            return self.forward(s, Batch(s, step))
+            batch = Batch(s, step)
+            if self.prompt and batch.cold and len(step.rows) == 1 and len(batch.ids) == self.prompt.length:
+                return self.prompt.replay(batch)
+            return self.forward(s, batch)
         if self.graphs:
             size = 1 << (len(step.rows) - 1).bit_length()
             return self.graphs[step.width or s.width, size].replay(s, self.forward, step)

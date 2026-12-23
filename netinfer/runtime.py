@@ -123,6 +123,7 @@ def worker(rank, port, config, channel):
                     # Keep the previous callable until all ranks vote to commit.
                     if active is not None:
                         active.graphs.clear()
+                        active.prompt = None
                         gc.collect()
                         torch.npu.empty_cache()
                     staged = Runner(state, staged, config.graphs, config.adaptive)

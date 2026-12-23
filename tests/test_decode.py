@@ -61,7 +61,7 @@ class TestDecode(unittest.TestCase):
                 out = model.forward(s, Batch(s, pre)).tolist()
                 pos = [125, 132]
                 sequence = [list(t) for t in out]
-                for n, width in ((2, 4), (1, 7), (2, 7), (2, 4), (1, 4), (2, 7)):
+                for n, width in ((2, 4), (1, 7), (2, 7), (2, 4), (1, 4), (2, 7), (2, 7), (2, 7)):
                     selected = tuple(Row(i + 1, pos[i], [out[i][-1]], accepted=len(out[i])) for i in range(n))
                     step = Step(False, selected, width)
                     if captured:

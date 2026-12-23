@@ -87,10 +87,13 @@ def delta(x, w: Delta, s: State, b: Batch, i: int):
         return kernels.norm_gate(out, x, w.norm)
     if b.prefill:
         if len(b.rows) == 1 and not len(x) % 64:
-            history = conv[b.rows[0].slot, :3]
+            # The short prefill graph must read the current request's slot.
+            selected = conv.index_select(0, b.state_ids)
+            history = selected[0, :3]
             if b.cold:
                 history.zero_()
             packed = kernels.prefill_conv(x, w, history)
+            conv.index_copy_(0, b.state_ids, selected)
         else:
             packed = causal_conv1d_fn(x[:, :2560].contiguous(), w.conv, None, conv_states=conv,
                                       query_start_loc=b.starts, cache_indices=b.slots,
@@ -248,7 +251,7 @@ def wait_exchange(item):
 
 def pipeline(s, batch):
     """Data flow per half: TP GEMM -> RS -> local residual/quant -> AG -> next TP GEMM."""
-    halves = half_batches(s, batch)
+    halves = batch.halves or half_batches(s, batch)
     layers = s.weights.layers
     items = []
     for half in halves:
@@ -288,7 +291,7 @@ def forward(s: State, b: Batch):
             h = mtp(s, b.draft_step(offset), ids[-1].contiguous(), h)
             ids.append(greedy(s, h, draft=True))
         b.ids = torch.stack(ids, dim=1).flatten()
-    if b.prefill and b.ids.numel() >= 4096 and b.ids.numel() % 256 == 0:
+    if b.prefill and (b.halves or (b.ids.numel() >= 4096 and b.ids.numel() % 256 == 0)):
         hidden = pipeline(s, b)
     else:
         sp = b.prefill and b.ids.numel() >= 2048 and b.ids.numel() % TP == 0

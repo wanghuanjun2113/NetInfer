@@ -10,9 +10,9 @@ if os.environ.get("NETINFER_TEST_DEVICE") != "1":
 import torch
 import torch_npu as npu
 
-from netinfer.graph import DecodeGraph
+from netinfer.graph import DecodeGraph, PromptGraph
 from netinfer.kernels import rescale, swiglu
-from netinfer.model import delta, full, linear
+from netinfer.model import delta, full, half_batches, linear
 from netinfer.scheduler import Row, Step
 from netinfer.state import Batch, State, decode_input
 from netinfer.weights import Delta, Full, Matrix
@@ -210,3 +210,31 @@ class TestDevice(unittest.TestCase):
         torch.testing.assert_close(torch.cat([a, b]), whole[:256], rtol=.01, atol=.001)
         torch.testing.assert_close(s.ssm[0, 3].cpu(), s.ssm[0, 1].cpu(), rtol=.001, atol=.0001)
         self.assertTrue(torch.equal(s.conv[0, 3, :3].cpu(), s.conv[0, 1, :3].cpu()))
+
+    def test_prompt_graph_refreshes_slot_and_page_map(self):
+        s = self.s
+        w = Delta(torch.randn(4, 2560).bfloat16().npu(), torch.full((12,), -2.).npu(),
+                  torch.zeros(12).npu(), torch.ones(128).bfloat16().npu())
+        values = torch.randn(64, 4128).bfloat16().npu()
+
+        def run(state, b):
+            pieces = b.halves or half_batches(state, b)
+            hidden = [delta(values.index_select(0, part.ids.long()), w, state, part, 0) for part in pieces]
+            fields = [b.future, *(part.slots for part in pieces), *(part.table[:, 0] for part in pieces),
+                      *(part.locations.int() for part in pieces)]
+            return torch.cat(hidden), torch.cat(fields)
+
+        graph = PromptGraph(s, run, torch.npu.Stream(), torch.npu.graph_pool_handle())
+        for slot in (2, 1, 9, 2):
+            ids = torch.randint(0, 64, (2048,)).tolist()
+            pages = tuple(torch.randperm(32)[:16].tolist())
+            step = Step(True, (Row(slot, 0, ids, pages, next_id=slot+2),))
+            s.admit(step)
+            b = Batch(s, step)
+            expected, fields = run(s, b)
+            end = s.ssm[0, slot].cpu()
+            s.ssm[0, slot].fill_(torch.nan)
+            y, observed = graph.replay(b)
+            self.assertTrue(torch.equal(fields.cpu(), observed.cpu()))
+            torch.testing.assert_close(expected.cpu(), y.cpu())
+            torch.testing.assert_close(end, s.ssm[0, slot].cpu())

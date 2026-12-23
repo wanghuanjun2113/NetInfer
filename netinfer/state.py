@@ -13,6 +13,7 @@ from .weights import Weights
 class State:
     def __init__(self, rank: int, weights: Weights, pages: int, drafts: int):
         self.rank, self.weights, self.width = rank, weights, 1 + drafts
+        self.prefill_group = None
         n = SLOTS + SLOTS // 2  # At most 7 graph padding rows, each with independent state.
         self.table = torch.full((n, TABLE_WIDTH), pages, device="npu", dtype=torch.int32)
         self.scratch = torch.arange(pages, pages + n, device="npu", dtype=torch.int32)
@@ -59,6 +60,7 @@ class Batch:
         self.kv_lengths = [row.start + (len(row.ids) if step.prefill else self.width) for row in step.rows]
         if step.prefill:
             self.rows = step.rows
+            self.halves = None
             def tensor(seq, dtype=torch.int32):
                 return torch.tensor(list(seq), dtype=dtype, device=device)
 
