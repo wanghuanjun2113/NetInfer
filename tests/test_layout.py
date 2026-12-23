@@ -6,7 +6,7 @@ import torch
 from netinfer import PAGE, SLOTS, TABLE_WIDTH
 from netinfer.scheduler import Row, Step
 from netinfer.state import Batch, decode_input, half_batches, verify
-from netinfer.weights import shard
+from netinfer.weights import pair_channels, shard
 
 
 class TestLayout(unittest.TestCase):
@@ -27,6 +27,15 @@ class TestLayout(unittest.TestCase):
             self.assertEqual(q[0], rank * 512)
             self.assertEqual(k[0], 2048 + rank * 512)
             self.assertEqual(v[0], 4096 + rank * 1536)
+
+    def test_pair_channels_uses_same_permutation_for_scales_and_weights(self):
+        ids = torch.arange(8704)
+        x = ids[:, None].expand(-1, 3)
+        paired = pair_channels(*x.chunk(2)).view(34, 256, 3)
+        scales = pair_channels(*ids.chunk(2))
+        self.assertTrue(torch.equal(paired[:, :128].reshape(-1, 3), x[:4352]))
+        self.assertTrue(torch.equal(paired[:, 128:].reshape(-1, 3), x[4352:]))
+        self.assertTrue(torch.equal(scales, paired[:, :, 0].flatten()))
 
     def test_mixed_chunk(self):
         self.s.table[2, :2] = torch.tensor([23, 3])

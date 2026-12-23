@@ -15,7 +15,7 @@ from netinfer.kernels import apply_gate, norm_gate, prepare_gdn, qkv, rescale, s
 from netinfer.model import delta, full, linear
 from netinfer.scheduler import Row, Step
 from netinfer.state import Batch, State, decode_input, half_batches
-from netinfer.weights import Delta, Full, Matrix
+from netinfer.weights import Delta, Full, Matrix, pair_channels
 
 
 class TestDevice(unittest.TestCase):
@@ -103,6 +103,18 @@ class TestDevice(unittest.TestCase):
             self.assertTrue(torch.equal(gate[..., :12].cpu(), fused[..., :12].cpu()))
             z = bf(2 * width, 12, 128)
             self.assertTrue(torch.equal(norm_gate(z, ref, gdn.norm).cpu(), norm_gate(z, acc, gdn.norm, w, a).cpu()))
+
+    def test_paired_gate_decode_layout(self):
+        for n in (1, 4, 7, 16, 28, 64, 112, 128):
+            acc = torch.randint(-250000, 250000, (n, 8704), dtype=torch.int32)
+            sw = (torch.rand(8704) / 128).bfloat16()
+            sa = torch.rand(n, device="npu") / 64
+            raw = pair_channels(*acc.T.chunk(2)).T.contiguous().npu()
+            paired = pair_channels(*sw.chunk(2)).npu()
+            q, scale = swiglu(raw, paired, sa, paired=True)
+            expected, ref = swiglu(acc.npu(), sw.npu(), sa)
+            self.assertTrue(torch.equal(q.cpu(), expected.cpu()))
+            self.assertTrue(torch.equal(scale.cpu(), ref.cpu()))
 
     def check_quant(self, op, q, scale, q0, scale0):
         a, b = q.cpu().float() * scale.cpu()[:, None], q0.cpu().float() * scale0.cpu()[:, None]
