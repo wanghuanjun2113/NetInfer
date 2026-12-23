@@ -96,7 +96,7 @@ class TestDevice(unittest.TestCase):
         for pos in (127, 129, 131):
             step = Step(False, (Row(2, pos, [5]), Row(3, pos + 2, [7])))
             out = graph.replay(s, run, step).cpu()
-            eager = run(s, Batch(s, step, decode_input(step, 2).npu())).cpu()
+            eager = run(s, Batch(s, step, decode_input(step).npu())).cpu()
             torch.testing.assert_close(out, eager, atol=.001, rtol=.01)
             self.assertTrue(out.isfinite().all())
 
@@ -108,7 +108,7 @@ class TestDevice(unittest.TestCase):
 
         def run(step, vals):
             s.admit(step)
-            b = Batch(s, step, None if step.prefill else decode_input(step, 1).npu())
+            b = Batch(s, step, None if step.prefill else decode_input(step).npu())
             return delta(vals, w, s, b, 0).cpu().float()
 
         pre = run(Step(True, (Row(1, 0, [1] * 127, (0, 1)),)), x[:127])
@@ -140,10 +140,10 @@ class TestDevice(unittest.TestCase):
                 proposed = x[125:125 + width].clone()
                 proposed[accepted:].mul_(-10.)
                 step = Step(False, (Row(2, 125, [11]),))
-                delta(proposed, w, s, Batch(s, step, decode_input(step, 1).npu()), 0)
+                delta(proposed, w, s, Batch(s, step, decode_input(step).npu()), 0)
                 start = 125 + accepted
                 step = Step(False, (Row(2, start, [33], accepted=accepted),))
-                out = delta(x[start:start + width], w, s, Batch(s, step, decode_input(step, 1).npu()), 0)
+                out = delta(x[start:start + width], w, s, Batch(s, step, decode_input(step).npu()), 0)
                 scores.append(torch.cosine_similarity(out.cpu().float(), ref[start:start + width]).min().item())
             print("verify width", width, "cosines", scores, flush=True)
             self.assertGreater(min(scores), .98)
@@ -186,7 +186,7 @@ class TestDevice(unittest.TestCase):
             step = Step(False, (Row(2, start, [0], accepted=accepted),), width)
             values = x[start:start + width].clone()
             values[count:].mul_(-10.)
-            y = delta(values, w, s, Batch(s, step, decode_input(step, 1).npu()), 0)
+            y = delta(values, w, s, Batch(s, step, decode_input(step).npu()), 0)
             cos = torch.cosine_similarity(y[:count].cpu().float(), ref[start:start + count])
             self.assertGreater(cos.min().item(), .98)
             start += count

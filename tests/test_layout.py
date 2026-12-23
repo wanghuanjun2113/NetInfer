@@ -11,7 +11,7 @@ from netinfer.weights import shard
 
 class TestLayout(unittest.TestCase):
     def setUp(self):
-        rows = SLOTS * 3 // 2
+        rows = SLOTS + 1
         self.s = SimpleNamespace(
             side=torch.zeros(rows, dtype=torch.int32),
             width=2, offset=torch.arange(2, dtype=torch.int32),
@@ -41,23 +41,21 @@ class TestLayout(unittest.TestCase):
         self.assertEqual(b.locations[:2].tolist(), [23 * PAGE + 127, 3 * PAGE])
         self.assertEqual(b.pos[:4].tolist(), [127, 128, 0, 1])
 
-    def test_verify_and_padding(self):
+    def test_all_decode_batch_sizes(self):
         for n in range(1, SLOTS + 1):
             step = Step(False, tuple(Row(j + 1, 127, [j], accepted=1 + j % 2) for j in range(n)))
-            size = 1 << (n - 1).bit_length()
-            b = Batch(self.s, step, decode_input(step, size))
-            self.assertEqual(b.counts.tolist(), [0] + [2] * size)
+            b = Batch(self.s, step, decode_input(step))
+            self.assertEqual(b.counts.tolist(), [0] + [2] * n)
             self.assertEqual(b.ids[:2].tolist(), [0, 101])
             self.assertEqual(b.accepted[:n].tolist(), [1 + j % 2 for j in range(n)])
-            self.assertEqual(b.kv_lengths, [129] * n + [2] * (size - n))
-            self.assertEqual(len(set(b.locations.tolist())), size * 2)
-            self.assertEqual(len(set(b.state_ids.tolist())), size)
-            self.assertTrue(all(slot > SLOTS for slot in b.slots[n:].tolist()))
+            self.assertEqual(b.kv_lengths, [129] * n)
+            self.assertEqual(len(set(b.locations.tolist())), n * 2)
+            self.assertEqual(b.slots.tolist(), list(range(1, n+1)))
             self.assertEqual(b.trig[:2].flatten().tolist(), [127, 128])
 
     def test_limit_crossing(self):
         step = Step(False, (Row(1, 69631, [3]),))
-        b = Batch(self.s, step, decode_input(step, 1))
+        b = Batch(self.s, step, decode_input(step))
         self.assertEqual(b.pos.tolist(), [69631, 69632])
         self.assertEqual(b.locations.tolist(), [TABLE_WIDTH * PAGE + p for p in b.pos.tolist()])
 
@@ -65,7 +63,7 @@ class TestLayout(unittest.TestCase):
         self.s.width = 4
         self.s.offset = torch.arange(4, dtype=torch.int32)
         step = Step(False, (Row(1, 127, [1]), Row(3, 254, [5], accepted=4)))
-        b = Batch(self.s, step, decode_input(step, 2))
+        b = Batch(self.s, step, decode_input(step))
         self.assertEqual(b.state_ids.tolist(), [1, 3])
         self.assertEqual(b.kv_lengths, [131, 258])
         for j in (0, 1):
@@ -91,11 +89,11 @@ class TestLayout(unittest.TestCase):
         self.s.width = 7
         self.s.offset = torch.arange(7, dtype=torch.int32)
         step = Step(False, (Row(1, 127, [1], accepted=4), Row(3, 255, [2], accepted=2)), 4)
-        b = Batch(self.s, step, decode_input(step, 2))
+        b = Batch(self.s, step, decode_input(step))
         self.assertEqual(b.state_ids.tolist(), [1, 3])
         self.assertEqual(b.replay.tolist(), [0, 0])
-        second = Batch(self.s, step, decode_input(step, 2))
-        third = Batch(self.s, step, decode_input(step, 2))
+        second = Batch(self.s, step, decode_input(step))
+        third = Batch(self.s, step, decode_input(step))
         self.assertEqual(second.replay.tolist(), [4, 2])
         self.assertEqual(third.replay.tolist(), [-4, -2])
         self.assertEqual(b.pos.tolist(), [127, 128, 129, 130, 255, 256, 257, 258])

@@ -68,7 +68,7 @@ class TestDecode(unittest.TestCase):
                         y = runner(step)
                         self.assertEqual(y.device.type, "cpu")
                     else:
-                        y = model.forward(s, Batch(s, step, decode_input(step, n).npu()))
+                        y = model.forward(s, Batch(s, step, decode_input(step).npu()))
                     out[:n] = [[t for t in row if t >= 0] for row in y.tolist()]
                     for i in range(n):
                         pos[i] += len(out[i])

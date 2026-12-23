@@ -3,7 +3,7 @@
 import torch
 import torch_npu as npu
 
-from . import PAGE
+from . import PAGE, SLOTS
 from .scheduler import Row, Step
 from .state import Batch, State, decode_input
 
@@ -17,7 +17,7 @@ class DecodeGraph:
         self.workspaces = workspaces if workspaces is not None else {}
         self.update_stream = update_stream
         sample = Step(False, tuple(Row(j + 1, 0, [42]) for j in range(size)), self.width)
-        self.inputs = decode_input(sample, size).npu()
+        self.inputs = decode_input(sample).npu()
         self.graph = torch.npu.NPUGraph()
         self.signature = self.identity(state, forward)
         with torch.npu.stream(stream):
@@ -62,8 +62,8 @@ class DecodeGraph:
     def replay(self, state, forward, step):
         if self.identity(state, forward) != self.signature:
             raise RuntimeError("resident model changed after graph capture")
-        self.inputs.copy_(decode_input(step, self.size), non_blocking=True)
-        positions = [r.start for r in step.rows] + [0] * (self.size - len(step.rows))
+        self.inputs.copy_(decode_input(step), non_blocking=True)
+        positions = [r.start for r in step.rows]
         lengths = {off: [pos + off for pos in positions] for off in range(1, self.width + 1)}
         # Rank 0 can return before the previous MTP tail completes. Do not
         # reuse its attention events until that tail has consumed them.
@@ -80,8 +80,8 @@ class DecodeGraph:
             # computed. The next graph and all KV writes stay on the main stream.
             if self.verified is not None:
                 self.fence.replay()
-                return self.result[:len(step.rows)].cpu()
-        return self.result[:len(step.rows)]
+                return self.result.cpu()
+        return self.result
 
 
 class PromptGraph:
@@ -108,6 +108,8 @@ class PromptGraph:
             forward(state, b)
         with torch.npu.graph(self.graph, stream=stream, pool=pool):
             self.result = forward(state, b)
+        with torch.npu.stream(stream):
+            self.graph.replay()
 
     def replay(self, batch):
         for field in ("ids", "slots", "state_ids", "table", "locations", "future"):
@@ -128,7 +130,7 @@ class Runner:
             workspaces = {}
             torch.npu.synchronize()
             for width in ((state.width, 4) if adaptive else (state.width,)):
-                for size in (16, 8, 4, 2, 1):
+                for size in range(SLOTS, 0, -1):
                     self.graphs[width, size] = DecodeGraph(state, forward, size, pool, stream, update, width,
                                                            workspaces)
             if state.prefill_group is not None:
@@ -144,7 +146,6 @@ class Runner:
                 return self.prompt.replay(batch)
             return self.forward(s, batch)
         if self.graphs:
-            size = 1 << (len(step.rows) - 1).bit_length()
-            return self.graphs[step.width or s.width, size].replay(s, self.forward, step)
-        inputs = decode_input(step, len(step.rows)).npu()
+            return self.graphs[step.width or s.width, len(step.rows)].replay(s, self.forward, step)
+        inputs = decode_input(step).npu()
         return self.forward(s, Batch(s, step, inputs))

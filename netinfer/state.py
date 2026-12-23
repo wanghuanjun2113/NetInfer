@@ -14,12 +14,12 @@ class State:
     def __init__(self, rank: int, weights: Weights, pages: int, drafts: int):
         self.rank, self.weights, self.width = rank, weights, 1 + drafts
         self.prefill_group = None
-        n = SLOTS + SLOTS // 2  # At most 7 graph padding rows, each with independent state.
+        n = SLOTS + 1  # Slot zero is reserved by the convolution operator.
         self.table = torch.full((n, TABLE_WIDTH), pages, device="npu", dtype=torch.int32)
         self.scratch = torch.arange(pages, pages + n, device="npu", dtype=torch.int32)
         self.draft = torch.zeros((n, 1), device="npu", dtype=torch.int32)
         self.hidden = torch.zeros((n, 5120), device="npu", dtype=torch.bfloat16)
-        # Each dummy row gets its own page for warmup, capture and padding.
+        # Each row gets its own scratch page for warmup and capture.
         self.kv = [torch.empty((2, pages + n, PAGE, 1, 256), dtype=torch.bfloat16, device="npu")
                    for _ in range(16 + bool(drafts))]
         self.ssm = torch.zeros((48, n, 12, 128, 128), dtype=torch.float32, device="npu")
@@ -43,9 +43,8 @@ class State:
             self.table[row.slot, :len(row.pages)].copy_(torch.tensor(row.pages, dtype=torch.int32), non_blocking=True)
 
 
-def decode_input(step: Step, size: int) -> torch.Tensor:
+def decode_input(step: Step) -> torch.Tensor:
     rows = [(r.slot, r.start, r.ids[0], r.accepted) for r in step.rows]
-    rows.extend((SLOTS + 1 + j, 0, 0, 1) for j in range(size - len(rows)))
     return torch.tensor(rows, dtype=torch.int32).T.contiguous()
 
 
@@ -98,7 +97,6 @@ class Batch:
             self.cu = tuple(range(0, (n + 1) * self.width, self.width))
             self.starts = torch.arange(n + 1, device=device, dtype=torch.int32) * self.width
             self.counts = torch.cat((self.starts[:1], self.starts[1:] - self.starts[:-1]))
-            self.kv_lengths.extend([self.width] * (n - len(step.rows)))
             self.cold = False
             index = torch.arange(n, device=device, dtype=torch.int32)[:, None].expand(-1, self.width).flatten()
 
