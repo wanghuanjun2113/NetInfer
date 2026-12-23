@@ -13,6 +13,7 @@ class TestLayout(unittest.TestCase):
     def setUp(self):
         rows = SLOTS * 3 // 2
         self.s = SimpleNamespace(
+            side=torch.zeros(rows, dtype=torch.int32),
             width=2, offset=torch.arange(2, dtype=torch.int32),
             draft=torch.arange(100, 100 + rows, dtype=torch.int32).view(-1, 1),
             rope=torch.arange(TABLE_WIDTH * PAGE).view(-1, 1),
@@ -50,7 +51,7 @@ class TestLayout(unittest.TestCase):
             self.assertEqual(b.accepted[:n].tolist(), [1 + j % 2 for j in range(n)])
             self.assertEqual(b.kv_lengths, [129] * n + [2] * (size - n))
             self.assertEqual(len(set(b.locations.tolist())), size * 2)
-            self.assertEqual(len(set(b.state_ids.tolist())), size * 2)
+            self.assertEqual(len(set(b.state_ids.tolist())), size)
             self.assertTrue(all(slot > SLOTS for slot in b.slots[n:].tolist()))
             self.assertEqual(b.trig[:2].flatten().tolist(), [127, 128])
 
@@ -65,7 +66,7 @@ class TestLayout(unittest.TestCase):
         self.s.offset = torch.arange(4, dtype=torch.int32)
         step = Step(False, (Row(1, 127, [1]), Row(3, 254, [5], accepted=4)))
         b = Batch(self.s, step, decode_input(step, 2))
-        self.assertEqual(b.state_ids.tolist(), [4, 5, 6, 7, 12, 13, 14, 15])
+        self.assertEqual(b.state_ids.tolist(), [1, 3])
         self.assertEqual(b.kv_lengths, [131, 258])
         for j in (0, 1):
             draft = b.draft_step(j)
@@ -86,12 +87,17 @@ class TestLayout(unittest.TestCase):
                 self.assertEqual(result[i, :i + 1].tolist(), target[i, :i + 1].tolist())
                 self.assertEqual(result[i, i + 1:].tolist(), [-1] * (width - i - 1))
 
-    def test_shorter_graph_keeps_state_stride(self):
+    def test_shorter_graph_replays_exact_prefix(self):
         self.s.width = 7
         self.s.offset = torch.arange(7, dtype=torch.int32)
-        step = Step(False, (Row(1, 127, [1], accepted=4), Row(3, 255, [2])), 4)
+        step = Step(False, (Row(1, 127, [1], accepted=4), Row(3, 255, [2], accepted=2)), 4)
         b = Batch(self.s, step, decode_input(step, 2))
-        self.assertEqual(b.state_ids.tolist(), [7, 8, 9, 10, 21, 22, 23, 24])
+        self.assertEqual(b.state_ids.tolist(), [1, 3])
+        self.assertEqual(b.replay.tolist(), [0, 0])
+        second = Batch(self.s, step, decode_input(step, 2))
+        third = Batch(self.s, step, decode_input(step, 2))
+        self.assertEqual(second.replay.tolist(), [4, 2])
+        self.assertEqual(third.replay.tolist(), [-4, -2])
         self.assertEqual(b.pos.tolist(), [127, 128, 129, 130, 255, 256, 257, 258])
         self.assertEqual(b.kv_lengths, [131, 259])
         self.assertEqual(b.cu, (0, 4, 8))

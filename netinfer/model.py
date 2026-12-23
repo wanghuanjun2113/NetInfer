@@ -16,7 +16,7 @@ from .scheduler import Row, Step
 from .state import Batch, State, verify
 from .weights import Delta, Layer, Matrix
 
-ABI = 1
+ABI = 2
 SHARD = VOCAB // TP
 
 
@@ -83,6 +83,9 @@ def greedy(s: State, hidden, draft=False):
 
 def delta(x, w: Delta, s: State, b: Batch, i: int):
     conv, recurrent = s.conv[i], s.ssm[i]
+    if not b.prefill and s.width > 1:
+        out = kernels.decode_gdn(x, w, conv, recurrent, b.slots, s.updates[i], b.replay, b.accepted, b.width)
+        return kernels.norm_gate(out, x, w.norm)
     mixed = x[:, :2560].contiguous()
     if b.prefill:
         packed = causal_conv1d_fn(mixed, w.conv, None, conv_states=conv,

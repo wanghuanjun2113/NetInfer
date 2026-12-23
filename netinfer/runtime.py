@@ -46,7 +46,7 @@ def stage(code):
         exec(compile(src, filename, "exec"), mod.__dict__)
         modules.append(mod)
     kernels, model = modules
-    if model.ABI != 1 or not callable(model.forward):
+    if model.ABI != 2 or kernels.ABI != 2 or not callable(model.forward):
         raise ValueError("incompatible model ABI")
     inspect.signature(model.forward).bind(None, None)
     model.kernels = kernels

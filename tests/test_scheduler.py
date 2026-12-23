@@ -30,6 +30,18 @@ class TestScheduler(unittest.TestCase):
             with self.subTest(size=len(ids), limit=limit), self.assertRaises(ValueError):
                 Request(0, ids, limit)
 
+    def test_shrink_after_full_acceptance_in_a_mixed_batch(self):
+        s = Scheduler(8, 2048, 6, adaptive=True)
+        for i in range(4):
+            s.submit(Request(i, [4], 128))
+        list(s.commit(s.schedule(), [[5]] * 4))
+        list(s.commit(s.schedule(), [[1] * 4] * 3 + [[2]]))
+        self.assertEqual(s.schedule().width, 7)
+        list(s.commit(s.schedule(), [[1] * 7] + [[2]] * 3))
+        step = s.schedule()
+        self.assertEqual(step.width, 4)
+        self.assertEqual([r.accepted for r in step.rows], [7, 1, 1, 1])
+
     def test_chunk_and_rollback(self):
         s = Scheduler(5, chunk=3, drafts=1)
         r = Request(1, [11, 12, 13, 14, 15], 6)

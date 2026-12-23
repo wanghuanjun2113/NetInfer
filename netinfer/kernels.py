@@ -5,6 +5,8 @@ import triton
 import triton.language as tl
 from triton.language.extra.cann.extension import extract_slice, insert_slice
 
+ABI = 2
+
 
 @triton.jit
 def _qkv(X, QW, KW, ROT, Q, K, V, G):
@@ -99,3 +101,97 @@ def swiglu(x):
     scale = x.new_empty((x.shape[0],), dtype=torch.float32)
     _swiglu[(x.shape[0],)](x, y, scale)
     return y, scale
+
+
+@triton.jit
+def _conv_gates(X, CONV, WEIGHTS, LOG_A, DT, SLOTS, ACCEPTED, QKV, GATES,
+                W: tl.constexpr, HISTORY: tl.constexpr):
+    h = tl.program_id(0)
+    row = tl.program_id(1)
+    t = tl.arange(0, W)
+    if h == 20:
+        j = tl.arange(0, 16)
+        base = X + row * W * 4128 + 4096 + t[:, None] * 4128 + j[None, :]
+        keep = (t[:, None] < W) & (j[None, :] < 12)
+        bias = tl.load(DT + j, j < 12, 0.)
+        z = tl.load(base + 12, keep, 0.).to(tl.float32) + bias[None, :]
+        a = -tl.exp(tl.load(LOG_A + j, j < 12, 0.))
+        beta = tl.sigmoid(tl.load(base, keep, 0.).to(tl.float32))
+        decay = tl.exp(a[None, :] * tl.where(z > 20., z, tl.log(1. + tl.exp(z))))
+        off = (row * 2 * W + t[:, None]) * 16 + j[None, :]
+        tl.store(GATES + off, decay)
+        tl.store(GATES + off + W * 16, beta)
+    else:
+        d = tl.arange(0, 128)
+        slot = tl.load(SLOTS + row)
+        skip = tl.load(ACCEPTED + row) - 1
+        line = CONV + slot * HISTORY * 2560 + h * 128
+        old = tl.load(line + (skip + tl.arange(0, 3)[:, None]) * 2560 + d[None, :])
+        new = tl.load(X + (row * W + t[:, None]) * 4128 + h * 128 + d[None, :])
+        buf = tl.zeros((W + 3, 128), dtype=tl.bfloat16)
+        buf = insert_slice(buf, old, (0, 0), (3, 128), (1, 1))
+        buf = insert_slice(buf, new, (3, 0), (W, 128), (1, 1))
+        out = tl.zeros((W, 128), dtype=tl.float32)
+        for k in tl.static_range(4):
+            x = extract_slice(buf, (k, 0), (W, 128), (1, 1)).to(tl.float32)
+            weight = tl.load(WEIGHTS + k * 2560 + h * 128 + d).to(tl.float32)
+            out += x * weight[None, :]
+        hist = extract_slice(buf, (1, 0), (W + 2, 128), (1, 1))
+        tl.store(line + tl.arange(0, W + 2)[:, None] * 2560 + d[None, :], hist)
+        out = (out * tl.sigmoid(out)).to(tl.bfloat16).to(tl.float32)
+        if h < 8:
+            ratio = tl.where(h < 4, 0.08838834764831845, 1.)
+            out *= (ratio * tl.rsqrt(tl.sum(out * out, 1) + 1.e-6))[:, None]
+        tl.store(QKV + ((row * 20 + h) * W + t[:, None]) * 128 + d[None, :], out)
+
+
+def prepare_gdn(x, w, conv, slots, accepted, width):
+    n = len(slots)
+    qkv = x.new_empty((n, 20, width, 128), dtype=torch.float32)
+    gates = x.new_empty((n, 2, width, 16), dtype=torch.float32)
+    _conv_gates[(21, n)](x, conv, w.conv, w.log_a, w.bias, slots, accepted, qkv, gates, width, conv.shape[1])
+    return qkv, gates
+
+
+@triton.jit
+def _replay_verify(QKV, G, S, SLOT, LOG, PAST, Y, W: tl.constexpr, CAP: tl.constexpr, B: tl.constexpr):
+    tile, h, row = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    slot = tl.load(SLOT + row)
+    past = tl.load(PAST + row)
+    # The sign selects the read buffer. No tile overwrites keys another tile might still need.
+    old = tl.where(past > 0, 1, 0)
+    source = LOG + ((2 * slot + old) * 12 + h) * CAP * 264
+    dest = LOG + ((2 * slot + 1 - old) * 12 + h) * CAP * 264
+    i = tile * B + tl.arange(0, B)
+    j = tl.arange(0, 128)
+    addr = S + (slot * 12 + h) * 16384 + i[:, None] * 128 + j[None, :]
+    s = tl.load(addr)
+    for t in range(tl.abs(past)):
+        r = source + 264 * t
+        u = tl.load(r + i)
+        k = tl.load(r + 128 + j)
+        s = s * tl.load(r + 256) + u[:, None] * k[None, :]
+    # Only the previously accepted prefix updates the persistent state.
+    tl.store(addr, s)
+    for t in range(W):
+        q = tl.load(QKV + ((row * 20 + h // 3) * W + t) * 128 + j)
+        k = tl.load(QKV + ((row * 20 + 4 + h // 3) * W + t) * 128 + j)
+        v = tl.load(QKV + ((row * 20 + 8 + h) * W + t) * 128 + i)
+        decay = tl.load(G + (row * 2 * W + t) * 16 + h)
+        beta = tl.load(G + ((row * 2 + 1) * W + t) * 16 + h)
+        s = s * decay
+        u = (v - tl.sum(s * k[None, :], 1)) * beta
+        s = s + u[:, None] * k[None, :]
+        tl.store(Y + ((row * W + t) * 12 + h) * 128 + i, tl.sum(s * q[None, :], 1))
+        record = dest + t * 264
+        tl.store(record + i, u)
+        if tile == 0:
+            tl.store(record + 128 + j, k)
+            tl.store(record + 256, decay)
+
+
+def decode_gdn(x, w, conv, state, slots, log, past, accepted, width, block=64):
+    qkv, gates = prepare_gdn(x, w, conv, slots, accepted, width)
+    y = x.new_empty((len(slots) * width, 12, 128))
+    _replay_verify[(128 // block, 12, len(slots))](qkv, gates, state, slots, log, past, y, width, log.shape[-2], block)
+    return y

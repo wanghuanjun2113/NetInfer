@@ -16,6 +16,7 @@ for rank in 0 1 2 3; do
         { echo "NPU $rank busy, unhealthy or not a 910B4" >&2; exit 1; }
 done
 exec docker run --rm --privileged --name "$name" --shm-size=16g --ulimit memlock=-1:-1 \
+    --tmpfs /niwork:rw,size=1g,mode=0700 -e ASCEND_WORK_PATH=/niwork \
     --device /dev/davinci0 --device /dev/davinci1 --device /dev/davinci2 --device /dev/davinci3 \
     --device /dev/davinci_manager --device /dev/devmm_svm --device /dev/hisi_hdc \
     -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
@@ -25,5 +26,6 @@ exec docker run --rm --privileged --name "$name" --shm-size=16g --ulimit memlock
     -v "$root/netinfer:/app/netinfer:ro" -v "$model:/model:ro" -w /app \
     -v "$cache/triton:/root/.triton" -v "$cache/logs:/root/ascend/log" -v "$cache/xdg:/root/.cache" \
     -p "127.0.0.1:$port:8000" -e ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 -e HCCL_OP_EXPANSION_MODE=AIV \
+    -e HCCL_BUFFSIZE=64 -e PYTORCH_NPU_ALLOC_CONF=expandable_segments:True \
     -e OMP_NUM_THREADS=1 -e HF_HUB_OFFLINE=1 -e PYTHONDONTWRITEBYTECODE=1 \
     "$image" python3 -u -m netinfer /model --host 0.0.0.0 "$@"

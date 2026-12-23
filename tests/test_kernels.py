@@ -57,6 +57,41 @@ class KernelTest(unittest.TestCase):
             expected *= F.silu(proj[:, 2560:4096].reshape(n, 12, 128).float())
             self.check(o, expected.view(n, 1536).bfloat16())
 
+    def test_replay_with_reordered_slots_and_rejected_tails(self):
+        # The reference saves the actual state after each accepted prefix. The
+        # device keeps one older matrix and a table of rank-one corrections.
+        saved = torch.randn(3, 12, 128, 128)
+        state = saved.clone().to(self.device)
+        log = torch.full((6, 12, 7, 264), torch.nan, device=self.device)
+        past = torch.zeros(3, dtype=torch.int32)
+        for width, slots, keep in [(7, [1, 2], [7, 2]), (4, [2, 1], [1, 4]), (7, [1], [3]), (4, [1, 2], [2, 3])]:
+            # Keep the oracle in FP32 so BF16 rounding differences in the CPU
+            # interpreter cannot hide a prefix or buffer-indexing error.
+            qkv = torch.randn(len(slots), 20, width, 128)
+            qkv[:, :8] = F.normalize(qkv[:, :8], dim=3)
+            gates = torch.rand(len(slots), 2, width, 16)
+            got = torch.empty(len(slots) * width, 12, 128, device=self.device)
+            kernels._replay_verify[(2, 12, len(slots))](
+                qkv.to(self.device), gates.to(self.device), state,
+                torch.tensor(slots, dtype=torch.int32, device=self.device), log, past[slots].to(self.device),
+                got, width, 7, 64)
+            torch.testing.assert_close(state.cpu()[slots], saved[slots], atol=1.e-4, rtol=.001)
+            want = []
+            for i, (slot, count) in enumerate(zip(slots, keep)):
+                h = saved[slot]
+                for j in range(width):
+                    q, k, v = qkv[i, :, j].split([4, 4, 12])
+                    q, k = q.repeat_interleave(3, 0), k.repeat_interleave(3, 0)
+                    decay, beta = gates[i, :, j, :12]
+                    h = h * decay[:, None, None]
+                    u = (v - (h * k[:, None]).sum(2)) * beta[:, None]
+                    h = h + u[:, :, None] * k[:, None]
+                    want.append((h * q[:, None]).sum(2))
+                    if j + 1 == count:
+                        saved[slot] = h
+                past[slot] = count if past[slot] <= 0 else -count
+            torch.testing.assert_close(got.cpu(), torch.stack(want), rtol=.0001, atol=1.e-5)
+
 
 if __name__ == "__main__":
     unittest.main()

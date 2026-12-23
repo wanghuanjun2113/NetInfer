@@ -147,7 +147,7 @@ class TestDevice(unittest.TestCase):
 
         expected = run((Row(1, 0, [0] * 128, (1,)),), x[:128])
         run((Row(2, 0, [0] * 64, (2,)),), x[128:])
-        s.ssm[0, s.width].fill_(float("nan"))
+        s.ssm[0, 1].fill_(float("nan"))
         actual = run((Row(2, 64, [0] * 64), Row(1, 0, [0] * 128, (1,))),
                      torch.cat([x[128:], x[:128]]))
         torch.testing.assert_close(actual[64:], expected, atol=.001, rtol=.01)
@@ -167,7 +167,7 @@ class TestDevice(unittest.TestCase):
         ref = prefill(1, len(x)).cpu().float()
         start, accepted = 118, 1
         prefill(2, start)
-        for width, count in [(4, 2), (7, 7), (7, 4), (4, 3), (7, 1), (4, 4), (7, 5)]:
+        for width, count in [(4, 2), (7, 7), (4, 4), (7, 4), (4, 3), (7, 1), (4, 4), (7, 5)]:
             step = Step(False, (Row(2, start, [0], accepted=accepted),), width)
             values = x[start:start + width].clone()
             values[count:].mul_(-10.)

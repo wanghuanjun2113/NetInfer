@@ -21,7 +21,10 @@ class State:
         # Each dummy row gets its own page for warmup, capture and padding.
         self.kv = [torch.empty((2, pages + n, PAGE, 1, 256), dtype=torch.bfloat16, device="npu")
                    for _ in range(16 + bool(drafts))]
-        self.ssm = torch.zeros((48, n * self.width, 12, 128, 128), dtype=torch.float32, device="npu")
+        self.ssm = torch.zeros((48, n, 12, 128, 128), dtype=torch.float32, device="npu")
+        # Double-buffer each rank-one update (128 correction, 128 key, 1 decay, 7 pad).
+        self.updates = torch.empty((48, 2 * n, 12, self.width, 264), dtype=torch.float32, device="npu")
+        self.side = torch.zeros(n, dtype=torch.int32, device="npu")
         self.zero_state = torch.zeros((SLOTS, 12, 128, 128), dtype=torch.float32, device="npu")
         self.conv = torch.zeros((48, n, 3 + drafts, 2560), dtype=torch.bfloat16, device="npu")
         self.mask = torch.ones(2048, 2048, dtype=torch.bool).triu_(1).npu()
@@ -35,6 +38,7 @@ class State:
         if not fresh:
             return
         for row in fresh:
+            self.side[row.slot] = 0
             self.table[row.slot, :len(row.pages)].copy_(torch.tensor(row.pages, dtype=torch.int32), non_blocking=True)
 
 
@@ -68,7 +72,7 @@ class Batch:
             self.last = tensor((end - 1 for end in self.cu[1:]), torch.long)
             self.pos = tensor(p for r in step.rows for p in range(r.start, r.start + len(r.ids)))
             self.future = tensor(r.next_id if r.next_id is not None else -1 for r in step.rows)
-            self.state_ids = (self.slots * state.width).long()
+            self.state_ids = self.slots.long()
             self.starts = tensor(self.cu)
             index = tensor(i for i, n in enumerate(self.lengths) for _ in range(n))
             self.cold = all(r.start == 0 for r in step.rows)
@@ -83,7 +87,12 @@ class Batch:
             self.accepted = accepted if state.width > 1 else None
             offset = state.offset[:self.width]
             self.pos = (pos[:, None] + offset).view(-1)
-            self.state_ids = (self.slots[:, None] * state.width + offset).view(-1)
+            self.state_ids = self.slots
+            if state.width > 1:
+                # Zero at admission, then alternate the two history buffers on this slot.
+                side = state.side.index_select(0, self.slots)
+                self.replay = side * accepted
+                state.side.index_copy_(0, self.slots.long(), torch.where(side > 0, -1, 1).int())
             self.cu = tuple(range(0, (n + 1) * self.width, self.width))
             self.starts = torch.arange(n + 1, device=device, dtype=torch.int32) * self.width
             self.counts = torch.cat((self.starts[:1], self.starts[1:] - self.starts[:-1]))

@@ -95,10 +95,7 @@ class Scheduler:
         if decode and (self.decode_due or not prefill):
             self.decode_due = False
             width = self.drafts + 1
-            # The recurrent operator reads the previously accepted state from the
-            # current index vector. Never shorten that vector past the accepted row.
-            if (self.adaptive and all(r.accepted <= 4 for r in decode)
-                    and sum(r.third_hit for r in decode) <= 0.5 * len(decode)):
+            if self.adaptive and sum(r.third_hit for r in decode) <= 0.5 * len(decode):
                 width = 4
             return Step(False, tuple(Row(r.slot, r.done, [r.generated[-1]], accepted=r.accepted)
                                      for r in decode), width)

@@ -27,7 +27,7 @@ class DecodeGraph:
     def identity(s, forward):
         return (forward, s.weights.embedding.data_ptr(), s.kv[0].data_ptr(), s.table.data_ptr(),
                 s.ssm.data_ptr(), s.conv.data_ptr(), s.draft.data_ptr(), s.rope.data_ptr(),
-                s.hidden.data_ptr())
+                s.hidden.data_ptr(), s.side.data_ptr(), s.updates.data_ptr())
 
     def attention(self, args):
         q = args["query"]
