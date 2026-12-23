@@ -18,7 +18,7 @@ from .native import reduce
 from .state import Batch, State, half_batches, verify
 from .weights import Delta, Layer, Matrix
 
-ABI = 5
+ABI = 7
 SHARD = VOCAB // TP
 
 
@@ -109,13 +109,7 @@ def delta(x, w: Delta, s: State, b: Batch, i: int, scales=(None, None)):
         return kernels.norm_gate(out, x, w.norm, *scales)
     if b.prefill:
         if len(b.rows) == 1 and not len(x) % 64:
-            # The short prefill graph must read the current request's slot.
-            selected = conv.index_select(0, b.state_ids)
-            history = selected[0, :3]
-            if b.cold:
-                history.zero_()
-            packed = kernels.prefill_conv(x, w, history, b.tail)
-            conv.index_copy_(0, b.state_ids, selected)
+            packed = kernels.prefill_conv(x, w, conv, b.slots, b.cold, b.tail)
         else:
             packed = causal_conv1d_fn(x[:, :2560].contiguous(), w.conv, None, conv_states=conv,
                                       query_start_loc=b.starts, cache_indices=b.slots,
@@ -123,11 +117,9 @@ def delta(x, w: Delta, s: State, b: Batch, i: int, scales=(None, None)):
         q, k, v = (part.unsqueeze(0) for part in packed.split((4, 4, 12), dim=0))
         decay, beta = kernels.gates(x, w, b.tail, headed=True)
         # The FLA prefill kernel returns a new final state. Fresh rows never read a previous occupant.
-        initial = s.zero_state[:len(b.rows)] if b.cold else recurrent.index_select(0, b.state_ids)
+        initial = s.zero_state[:len(b.rows)] if b.cold else kernels.transpose_states(recurrent, b.slots)
         if b.mixed:
             initial.masked_fill_(~b.initial[:, None, None, None], 0.)
-        if not b.cold:
-            initial = initial.transpose(-1, -2).contiguous()
         args = dict(cu_seqlens=b.cu, chunk_indices=b.chunks, chunk_size=64)
         # Keep the per-head layout across preparation, recurrence and output.
         q, k, _, _, _, g, wy, u, _ = chunk_gated_delta_rule_fwd_prepare(
@@ -135,7 +127,7 @@ def delta(x, w: Delta, s: State, b: Batch, i: int, scales=(None, None)):
         history, updated, final = chunk_fwd_h(k, wy, u, g=g, initial_state=initial,
                                               output_final_state=True, **args)
         out = chunk_fwd_o(q, k, updated, history, 128 ** -0.5, g=g, output_layout="BNSD", **args)
-        recurrent.index_copy_(0, b.state_ids, final.transpose(-1, -2).contiguous().to(recurrent.dtype))
+        kernels.transpose_states(recurrent, b.slots, final)
         return kernels.norm_gate(out, x, w.norm, tail=b.tail, headed=True)
     else:
         mixed = x[:, :2560].contiguous()
@@ -169,7 +161,7 @@ def full(x, w, s: State, b: Batch, i: int, scales=(None, None)):
                 actual_seq_lengths_kv=b.cu[1:] if cold else b.kv_lengths,
                 block_table=None if cold else b.table, block_size=PAGE,
                 atten_mask=s.mask if causal else None, sparse_mode=3 if causal else 0)
-    if b.capture is not None:
+    if b.capture is not None and not b.prefill:
         out = b.capture.attention(args)
     else:
         out = npu.npu_fused_infer_attention_score(**args)[0]
@@ -351,15 +343,13 @@ def forward(s: State, b: Batch):
     if s.width == 1:
         return target[:, None]
     if b.prefill:
-        propose(s, b, hidden, target, b.last)
-        return target[:, None]
-    # A rejected proposal can never become output. Its KV is overwritten on the next step.
-    tokens, last = verify(b.ids.view(-1, b.width), target)
+        tokens, last = target[:, None], b.last
+    else:
+        tokens, last = verify(b.ids.view(-1, b.width), target)
     if b.capture is not None and s.rank == 0:
         b.capture.verified = torch.npu.ExternalEvent()
         b.capture.verified.record()
     propose(s, b, hidden, target, last)
-    # A graph must finish all work it forks onto the transfer stream.
-    if s.transfer is not None:
+    if not b.prefill and s.transfer is not None:
         torch.npu.current_stream().wait_stream(s.transfer)
     return tokens

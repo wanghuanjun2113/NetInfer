@@ -277,6 +277,31 @@ class TestDevice(unittest.TestCase):
         torch.testing.assert_close(s.ssm[0, 3].cpu(), s.ssm[0, 1].cpu(), rtol=.001, atol=.0001)
         self.assertTrue(torch.equal(s.conv[0, 3, :3].cpu(), s.conv[0, 1, :3].cpu()))
 
+    def test_prompt_handoff_and_immediate_reuse(self):
+        s = self.s
+
+        def run(state, b):
+            first = b.ids.index_select(0, b.last) + 3
+            if b.capture is not None:
+                b.capture.verified = torch.npu.ExternalEvent()
+                b.capture.verified.record()
+            state.draft.index_copy_(0, b.state_ids, (first-1)[:, None])
+            return first
+
+        stream, update = torch.npu.Stream(), torch.npu.Stream()
+        graph = PromptGraph(s, run, stream, torch.npu.graph_pool_handle(), update_stream=update)
+        rows = {}
+        for t in range(20):
+            slot = 1 + (t*3) % 7
+            step = Step(True, (Row(slot, 0, [t]*2048, tuple(range(16))),))
+            s.admit(step)
+            visible = graph.replay(Batch(s, step))
+            self.assertEqual(visible.device.type, "cpu")
+            self.assertEqual(visible.item(), t+3)
+            rows[slot] = t+2
+        for slot, token in rows.items():
+            self.assertEqual(s.draft[slot].item(), token)
+
     def test_prompt_graph_selection_and_padding(self):
         s = self.s
 

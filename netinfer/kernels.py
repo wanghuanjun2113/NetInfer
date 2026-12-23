@@ -5,7 +5,7 @@ import triton
 import triton.language as tl
 from triton.language.extra.cann.extension import extract_slice, insert_slice
 
-ABI = 5
+ABI = 7
 
 
 @triton.jit
@@ -291,14 +291,23 @@ def decode_gdn(x, w, conv, state, slots, log, past, accepted, width, block=64, s
 
 
 @triton.jit(do_not_specialize=["n"])
-def _conv(X, WEIGHT, HISTORY, OUT, n, TAIL, T: tl.constexpr):
+def _conv(X, WEIGHT, HISTORY, OUT, n, TAIL, SLOT, STRIDE: tl.constexpr, COLD: tl.constexpr, T: tl.constexpr):
     tile, h = tl.program_id(0), tl.program_id(1)
     t = tile * T + tl.arange(0, T)[:, None]
     d = h * 128 + tl.arange(0, 128)[None, :]
     x = tl.load(X + t * 4128 + d)
     p = tl.arange(0, 3)[:, None]
     if tile == 0:
-        old = tl.load(HISTORY + p * 2560 + d)
+        base = HISTORY + tl.load(SLOT) * STRIDE
+        if COLD:
+            old = tl.zeros((3, 128), tl.bfloat16)
+        else:
+            old = tl.load(base + p * 2560 + d)
+        last = n - 3 + p
+        if TAIL is not None:
+            last = tl.load(TAIL + tl.arange(0, 3)).to(tl.int32)[:, None]
+        newest = tl.load(X + last * 4128 + d)
+        tl.store(base + p * 2560 + d, newest)
     else:
         old = tl.load(X + (tile * T - 3 + p) * 4128 + d)
     buf = tl.zeros((T + 3, 128), tl.bfloat16)
@@ -314,13 +323,10 @@ def _conv(X, WEIGHT, HISTORY, OUT, n, TAIL, T: tl.constexpr):
     tl.store(OUT + off, y * tl.sigmoid(y))
 
 
-def prefill_conv(x, w, history, tail=None):
-    tile = 64
+def prefill_conv(x, w, bank, slot, cold, tail=None):
     n = len(x)
     out = x.new_empty((20, n, 128))
-    _conv[(n // tile, 20)](x, w.conv, history, out, n, tail, tile)
-    last = x[-3:] if tail is None else x.index_select(0, tail)
-    history.copy_(last[:, :2560])
+    _conv[(n // 64, 20)](x, w.conv, bank, out, n, tail, slot, bank.stride(0), cold, 64)
     return out
 
 
@@ -339,3 +345,24 @@ def rescale(acc, weight, activation):
     out = acc.new_empty((n, 5120), dtype=torch.bfloat16)
     _rescale[(n, 5120 // block)](acc, weight, activation, out, block)
     return out
+
+
+@triton.jit
+def _state_copy(A, B, ROWS, SCATTER: tl.constexpr, BLOCK: tl.constexpr):
+    vi, kj, h = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    slot = tl.load(ROWS + h // 12)
+    selected = slot * 12 + h % 12
+    src, dst = (h, selected) if SCATTER else (selected, h)
+    i = vi * BLOCK + tl.arange(0, BLOCK)
+    j = kj * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(A + src * 16384 + i[:, None] * 128 + j[None, :])
+    tl.store(B + dst * 16384 + j[:, None] * 128 + i[None, :], tl.trans(x))
+
+
+def transpose_states(pool, slots, final=None):
+    """Convert between FLA K×V and decode V×K while moving only the selected slots."""
+    block = 16
+    local = final if final is not None else pool.new_empty((len(slots), 12, 128, 128))
+    a, b = (local, pool) if final is not None else (pool, local)
+    _state_copy[(128 // block, 128 // block, len(slots) * 12)](a, b, slots, final is not None, block)
+    return local
