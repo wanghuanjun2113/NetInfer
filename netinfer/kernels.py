@@ -82,11 +82,17 @@ def norm_gate(x, projection, weight):
 
 
 @triton.jit
-def _swiglu(X, Y, S):
+def _swiglu(X, Y, S, W, A):
     row = tl.program_id(0)
     col = tl.arange(0, 4352)
     gate = tl.load(X + row * 8704 + col).to(tl.float32)
     up = tl.load(X + row * 8704 + 4352 + col).to(tl.float32)
+    if W is not None:
+        # For small-M quantized GEMM the scales are multiplied before
+        # applying them to the accumulator. Rounding here affects token ties.
+        act = tl.load(A + row)
+        gate = (gate * (tl.load(W + col).to(tl.float32) * act)).to(tl.bfloat16).to(tl.float32)
+        up = (up * (tl.load(W + col + 4352).to(tl.float32) * act)).to(tl.bfloat16).to(tl.float32)
     value = (gate * tl.sigmoid(gate) * up).to(tl.bfloat16).to(tl.float32)
     amax = tl.max(tl.abs(value), axis=0)
     scale = amax / 127.
@@ -95,11 +101,11 @@ def _swiglu(X, Y, S):
     tl.store(S + row, scale)
 
 
-def swiglu(x):
+def swiglu(x, weight=None, activation=None):
     # The packaged SwiGLU + quant op accepts at most 8192 input columns.
     y = x.new_empty((x.shape[0], 4352), dtype=torch.int8)
     scale = x.new_empty((x.shape[0],), dtype=torch.float32)
-    _swiglu[(x.shape[0],)](x, y, scale)
+    _swiglu[(x.shape[0],)](x, y, scale, weight, activation)
     return y, scale
 
 
@@ -225,4 +231,21 @@ def prefill_conv(x, w, history):
     out = x.new_empty((20, n, 128))
     _conv[(n // tile, 20)](x, w.conv, history, out, n, tile)
     history.copy_(x[-3:, :2560])
+    return out
+
+
+@triton.jit
+def _rescale(ACC, WEIGHT, ACT, OUT, B: tl.constexpr):
+    row = tl.program_id(0)
+    j = tl.program_id(1) * B + tl.arange(0, B)
+    x = tl.load(ACC + row * 5120 + j).to(tl.float32)
+    w = tl.load(WEIGHT + j).to(tl.float32)
+    tl.store(OUT + row * 5120 + j, x * (w * tl.load(ACT + row)))
+
+
+def rescale(acc, weight, activation):
+    n = len(acc)
+    block = 256 if n < 4 else 512 if n < 8 else 1280 if n < 16 else 2560 if n < 32 else 5120
+    out = acc.new_empty((n, 5120), dtype=torch.bfloat16)
+    _rescale[(n, 5120 // block)](acc, weight, activation, out, block)
     return out

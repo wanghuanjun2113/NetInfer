@@ -26,6 +26,6 @@ exec docker run --rm --privileged --name "$name" --shm-size=16g --ulimit memlock
     -v "$root/netinfer:/app/netinfer:ro" -v "$model:/model:ro" -w /app \
     -v "$cache/triton:/root/.triton" -v "$cache/logs:/root/ascend/log" -v "$cache/xdg:/root/.cache" \
     -p "127.0.0.1:$port:8000" -e ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 -e HCCL_OP_EXPANSION_MODE=AIV \
-    -e HCCL_BUFFSIZE=64 -e PYTORCH_NPU_ALLOC_CONF=expandable_segments:True \
+    -e HCCL_DETERMINISTIC=true -e HCCL_BUFFSIZE=64 -e PYTORCH_NPU_ALLOC_CONF=expandable_segments:True \
     -e OMP_NUM_THREADS=1 -e HF_HUB_OFFLINE=1 -e PYTHONDONTWRITEBYTECODE=1 \
     "$image" python3 -u -m netinfer /model --host 0.0.0.0 "$@"

@@ -34,7 +34,10 @@ def scatter_sum(x, group=None):
     return local
 
 
-def row(q, scale, w, sp):
+def row(q, scale, w, sp, small):
+    if small:
+        acc = npu.npu_quant_matmul(q, w.w, w.scale, output_dtype=torch.int32)
+        return reduce(kernels.rescale(acc, w.scale, scale))
     return (scatter_sum if sp else reduce)(matmul(q, scale, w))
 
 
@@ -158,10 +161,17 @@ def layer(x, residual, w: Layer, s: State, b: Batch, i: int, sp=None):
         x = full(x, w.attention, s, b, i // 4)
         if i == 64 and b.prefill:
             residual = residual.index_select(0, b.last)
-    x = row(*npu.npu_dynamic_quant(x), w.output, sp)
-    x, residual = project(x, residual, w.after, w.gate_up, sp)
-    ff = npu.npu_dynamic_quant(npu.npu_swiglu(x)) if b.prefill else kernels.swiglu(x)
-    return row(*ff, w.down, sp), residual
+    small = not b.prefill and len(x) <= 128
+    x = row(*npu.npu_dynamic_quant(x), w.output, sp, small)
+    if small:
+        q, _, residual, scale, _ = npu.npu_add_rms_norm_dynamic_quant(
+            x, residual, w.after, output_mask=[True, False])
+        acc = npu.npu_quant_matmul(q, w.gate_up.w, w.gate_up.scale, output_dtype=torch.int32)
+        ff = kernels.swiglu(acc, w.gate_up.scale, scale)
+    else:
+        x, residual = project(x, residual, w.after, w.gate_up, sp)
+        ff = npu.npu_dynamic_quant(npu.npu_swiglu(x)) if b.prefill else kernels.swiglu(x)
+    return row(*ff, w.down, sp, small), residual
 
 
 def mtp(s, b, ids, hidden):

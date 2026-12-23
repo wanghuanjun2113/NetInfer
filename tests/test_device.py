@@ -11,7 +11,7 @@ import torch
 import torch_npu as npu
 
 from netinfer.graph import DecodeGraph
-from netinfer.kernels import swiglu
+from netinfer.kernels import rescale, swiglu
 from netinfer.model import delta, full, linear
 from netinfer.scheduler import Row, Step
 from netinfer.state import Batch, State, decode_input
@@ -57,6 +57,21 @@ class TestDevice(unittest.TestCase):
             self.check_quant("swiglu", q, scale, q0, scale0)
             q, scale = npu.npu_dequant_swiglu_quant(x, activate_left=True, quant_mode=1)
             self.check_quant("dequant_swiglu", q, scale, q0, scale0)
+
+    def test_small_int32_epilogue(self):
+        for n in (1, 4, 7, 16, 24, 64, 112, 128):
+            a = torch.rand(n, device="npu") / 64
+            for width in (5120, 8704):
+                w = torch.rand(width, device="npu").bfloat16() / 128
+                acc = torch.randint(-200000, 200000, (n, width), device="npu", dtype=torch.int32)
+                expected = (acc.float() * (w.float() * a[:, None])).bfloat16()
+                if width == 5120:
+                    self.assertTrue(torch.equal(rescale(acc, w, a).cpu(), expected.cpu()))
+                else:
+                    q, s = swiglu(acc, w, a)
+                    q0, s0 = swiglu(expected)
+                    self.assertTrue(torch.equal(q.cpu(), q0.cpu()))
+                    self.assertTrue(torch.equal(s.cpu(), s0.cpu()))
 
     def check_quant(self, op, q, scale, q0, scale0):
         a, b = q.cpu().float() * scale.cpu()[:, None], q0.cpu().float() * scale0.cpu()[:, None]

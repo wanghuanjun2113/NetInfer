@@ -23,7 +23,7 @@ from .scheduler import Row, Step
 @dataclass(frozen=True)
 class Config:
     model: Path
-    pages: int = 6144
+    pages: int = 8720
     chunk: int = 8192
     drafts: int = 1
     graphs: bool = True

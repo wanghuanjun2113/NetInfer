@@ -10,9 +10,9 @@ def main():
     parser.add_argument("model", type=Path)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", default=8000, type=int)
-    parser.add_argument("--drafts", choices=["auto", *map(str, range(7))], default="1")
-    parser.add_argument("--chunk", type=int, choices=[2048, 4096, 8192, 16384], default=8192)
-    parser.add_argument("--pages", default=6144, type=int)
+    parser.add_argument("--drafts", choices=["auto", *map(str, range(7))], default="auto")
+    parser.add_argument("--chunk", type=int, choices=[2048, 4096, 8192, 16384], default=Config.chunk)
+    parser.add_argument("--pages", default=Config.pages, type=int)
     parser.add_argument("--eager", action="store_true")
     args = parser.parse_args()
     if args.pages < 545:
