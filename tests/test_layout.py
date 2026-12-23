@@ -5,7 +5,7 @@ import torch
 
 from netinfer import PAGE, SLOTS, TABLE_WIDTH
 from netinfer.scheduler import Row, Step
-from netinfer.state import Batch, decode_input
+from netinfer.state import Batch, decode_input, verify
 from netinfer.weights import shard
 
 
@@ -59,3 +59,29 @@ class TestLayout(unittest.TestCase):
         b = Batch(self.s, step, decode_input(step, 1))
         self.assertEqual(b.pos.tolist(), [69631, 69632])
         self.assertEqual(b.locations.tolist(), [TABLE_WIDTH * PAGE + p for p in b.pos.tolist()])
+
+    def test_draft_positions_follow_each_accepted_prefix(self):
+        self.s.width = 4
+        self.s.offset = torch.arange(4, dtype=torch.int32)
+        step = Step(False, (Row(1, 127, [1]), Row(3, 254, [5], accepted=4)))
+        b = Batch(self.s, step, decode_input(step, 2))
+        self.assertEqual(b.state_ids.tolist(), [4, 5, 6, 7, 12, 13, 14, 15])
+        self.assertEqual(b.kv_lengths, [131, 258])
+        for j in (0, 1):
+            draft = b.draft_step(j)
+            self.assertEqual(draft.kv_lengths, [128 + j, 255 + j])
+            self.assertEqual(draft.trig.flatten().tolist(), [127 + j, 254 + j])
+            self.assertEqual(draft.cu, (0, 1, 2))
+            self.assertEqual(draft.locations.tolist(), b.locations[j::4].tolist())
+
+    def test_all_rejection_points(self):
+        for width in (2, 3, 4):
+            inputs = torch.arange(width).repeat(width, 1)
+            target = inputs + 1
+            for i in range(width - 1):
+                target[i, i] = 9  # Includes a matching suffix after a mismatch.
+            result, last = verify(inputs, target.flatten())
+            self.assertEqual(last.tolist(), [i * (width + 1) for i in range(width)])
+            for i in range(width):
+                self.assertEqual(result[i, :i + 1].tolist(), target[i, :i + 1].tolist())
+                self.assertEqual(result[i, i + 1:].tolist(), [-1] * (width - i - 1))

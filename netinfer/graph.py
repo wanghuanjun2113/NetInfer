@@ -12,7 +12,7 @@ class DecodeGraph:
         self.size = size
         self.width = state.width
         self.tasks = []
-        self.workspace = None
+        self.workspaces = {}
         self.update_stream = update_stream
         sample = Step(False, tuple(Row(j + 1, 0, [42]) for j in range(size)))
         self.inputs = decode_input(sample, size).npu()
@@ -26,33 +26,36 @@ class DecodeGraph:
     @staticmethod
     def identity(s, forward):
         return (forward, s.weights.embedding.data_ptr(), s.kv[0].data_ptr(), s.table.data_ptr(),
-                s.ssm.data_ptr(), s.conv.data_ptr(), s.draft.data_ptr(), s.rope.data_ptr())
+                s.ssm.data_ptr(), s.conv.data_ptr(), s.draft.data_ptr(), s.rope.data_ptr(),
+                s.hidden.data_ptr())
 
     def attention(self, args):
         q = args["query"]
-        if self.workspace is None:
-            self.workspace = npu._npu_fused_infer_attention_score_get_max_workspace(**args)
+        tokens = q.shape[0]
+        if tokens not in self.workspaces:
+            self.workspaces[tokens] = npu._npu_fused_infer_attention_score_get_max_workspace(**args)
         out = torch.empty_like(q)
-        args.update(workspace=self.workspace, out=[out, q.new_empty(1)])
+        args.update(workspace=self.workspaces[tokens], out=[out, q.new_empty(1)])
         stream = torch.npu.current_stream()
         ready = torch.npu.ExternalEvent()
         ready.wait(stream)
         ready.reset(stream)
         torch.npu.graph_task_group_begin(stream)
         npu.npu_fused_infer_attention_score.out(**args)
-        self.tasks.append((torch.npu.graph_task_group_end(stream), ready, args))
+        # The capture sample starts at zero, so the captured length is the step offset.
+        self.tasks.append((torch.npu.graph_task_group_end(stream), ready, args, args["actual_seq_lengths_kv"][0]))
         return out
 
     def replay(self, state, forward, step):
         if self.identity(state, forward) != self.signature:
             raise RuntimeError("resident model changed after graph capture")
         self.inputs.copy_(decode_input(step, self.size), non_blocking=True)
-        lengths = [r.start + self.width for r in step.rows]
-        lengths.extend([self.width] * (self.size - len(lengths)))
+        positions = [r.start for r in step.rows] + [0] * (self.size - len(step.rows))
+        lengths = {off: [pos + off for pos in positions] for off in range(1, self.width + 1)}
         self.graph.replay()
         with torch.npu.stream(self.update_stream):
-            for handle, event, args in self.tasks:
-                args["actual_seq_lengths_kv"] = lengths
+            for handle, event, args, offset in self.tasks:
+                args["actual_seq_lengths_kv"] = lengths[offset]
                 torch.npu.graph_task_update_begin(self.update_stream, handle)
                 npu.npu_fused_infer_attention_score.out(**args)
                 torch.npu.graph_task_update_end(self.update_stream)

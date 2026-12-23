@@ -12,7 +12,7 @@ from fla_npu.ops.ascendc import (
 )
 
 from . import PAGE, TP, VOCAB, kernels
-from .state import Batch, State
+from .state import Batch, State, verify
 from .weights import Delta, Layer, Matrix
 
 ABI = 1
@@ -111,24 +111,38 @@ def layer(x, residual, w: Layer, s: State, b: Batch, i: int):
     return reduce(linear(x, w.down)), residual
 
 
-def propose(s: State, b: Batch, hidden, target, last):
+def mtp(s, b, ids, hidden):
     w = s.weights.draft
+    x = npu.npu_rms_norm(embed(s, ids), w.embedding_norm)[0]
+    h = npu.npu_rms_norm(hidden, w.hidden_norm)[0]
+    x = gather(linear(torch.cat((x, h), dim=-1), w.fc)).transpose(0, 1).reshape(-1, 5120)
+    x, residual = layer(x, None, w.layer, s, b, 64)
+    return npu.npu_add_rms_norm(x, residual, w.norm)[0]
+
+
+def propose(s: State, b: Batch, hidden, target, last):
     if b.prefill:
         # Shift inside each request. At a chunk boundary use the known prompt continuation.
         ids = b.ids.roll(-1)
         ids.index_copy_(0, b.last, torch.where(b.future < 0, target, b.future))
     else:
         ids = target
-    x = npu.npu_rms_norm(embed(s, ids), w.embedding_norm)[0]
-    h = npu.npu_rms_norm(hidden, w.hidden_norm)[0]
-    x = gather(linear(torch.cat((x, h), dim=-1), w.fc)).transpose(0, 1).reshape(-1, 5120)
-    x, residual = layer(x, None, w.layer, s, b, 64)
-    draft_h = npu.npu_add_rms_norm(x, residual, w.norm)[0].index_select(0, last)
-    draft = greedy(s, draft_h)
-    s.draft.index_copy_(0, b.slots.long(), draft[:, None])
+    h = mtp(s, b, ids, hidden).index_select(0, last)
+    if s.width > 2:
+        s.hidden.index_copy_(0, b.slots.long(), h)
+    s.draft.index_copy_(0, b.slots.long(), greedy(s, h)[:, None])
 
 
 def forward(s: State, b: Batch):
+    # Defer extra proposals until the accepted context length is known to the next step.
+    # This lets one graph cover every per-request rejection pattern without a host sync.
+    if not b.prefill and s.width > 2:
+        ids = list(b.ids.view(-1, 2).unbind(1))
+        h = s.hidden.index_select(0, b.slots)
+        for offset in range(s.width - 2):
+            h = mtp(s, b.draft_step(offset), ids[-1].contiguous(), h)
+            ids.append(greedy(s, h))
+        b.ids = torch.stack(ids, dim=1).flatten()
     x, residual = embed(s, b.ids), None
     for i, w in enumerate(s.weights.layers):
         x, residual = layer(x, residual, w, s, b, i)
@@ -140,8 +154,6 @@ def forward(s: State, b: Batch):
         propose(s, b, hidden, target, b.last)
         return target[:, None]
     # A rejected proposal can never become output. Its KV is overwritten on the next step.
-    pairs = target.view(-1, 2)
-    hit = b.ids[1::2] == pairs[:, 0]
-    last = torch.arange(len(hit), device=hit.device) * 2 + hit.long()
+    tokens, last = verify(b.ids.view(-1, s.width), target)
     propose(s, b, hidden, target, last)
-    return torch.stack((pairs[:, 0], torch.where(hit, pairs[:, 1], -1)), dim=1)
+    return tokens

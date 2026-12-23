@@ -1,6 +1,7 @@
 """Rank-local, long-lived device allocations. Only the scheduler owns page lifetimes."""
 
 import itertools
+from copy import copy
 
 import torch
 
@@ -15,7 +16,8 @@ class State:
         n = SLOTS + SLOTS // 2  # At most 7 graph padding rows, each with independent state.
         self.table = torch.full((n, TABLE_WIDTH), pages, device="npu", dtype=torch.int32)
         self.table[:, 0] = torch.arange(pages, pages + n, device="npu", dtype=torch.int32)
-        self.draft = torch.zeros((n, drafts), device="npu", dtype=torch.int32)
+        self.draft = torch.zeros((n, 1), device="npu", dtype=torch.int32)
+        self.hidden = torch.zeros((n, 5120), device="npu", dtype=torch.bfloat16)
         # Each dummy row gets its own page for warmup, capture and padding.
         self.kv = [torch.empty((2, pages + n, PAGE, 1, 256), dtype=torch.bfloat16, device="npu")
                    for _ in range(16 + bool(drafts))]
@@ -93,3 +95,27 @@ class Batch:
         blocks = self.table.flatten().index_select(0, flat)
         self.locations = (blocks * PAGE + self.pos % PAGE).long()
         self.trig = state.rope.index_select(0, self.pos)
+
+    def draft_step(self, offset):
+        """Only the draft attention layer sees this one-token input."""
+        b = copy(self)
+        b.width = 1
+        b.cu = tuple(range(len(self.slots) + 1))
+        b.kv_lengths = [length - self.width + offset + 1 for length in self.kv_lengths]
+        b.locations = self.locations[offset::self.width].contiguous()
+        b.trig = self.trig[offset::self.width].contiguous()
+        return b
+
+
+def verify(inputs, predictions):
+    """Keep predictions through the first mismatch, or through the bonus if all match."""
+    predictions = predictions.view_as(inputs)
+    prefix = torch.ones_like(inputs[:, 0], dtype=torch.bool)
+    keep = [prefix]
+    for i in range(1, inputs.shape[1]):
+        prefix = prefix & (inputs[:, i] == predictions[:, i - 1])
+        keep.append(prefix)
+    mask = torch.stack(keep, dim=1)
+    base = torch.arange(inputs.shape[0], device=inputs.device) * inputs.shape[1]
+    last = base + mask.long().sum(dim=1) - 1
+    return torch.where(mask, predictions, -1), last

@@ -35,6 +35,31 @@ class TestDevice(unittest.TestCase):
         want = (q.cpu().float() @ w.float()) * s.cpu().view(-1, 1) * scale
         torch.testing.assert_close(y.cpu(), want.bfloat16(), atol=.02, rtol=.01)
 
+    def test_norm_quant(self):
+        for tokens in (1, 16, 2048):
+            x = torch.randn(tokens, 5120).bfloat16().npu()
+            residual = torch.randn_like(x)
+            gamma = torch.randn(5120).bfloat16().npu()
+            ref, _, summed = npu.npu_add_rms_norm(x, residual, gamma)
+            q0, scale0 = npu.npu_dynamic_quant(ref)
+            q, _, out, scale, _ = npu.npu_add_rms_norm_dynamic_quant(
+                x, residual, gamma, output_mask=[True, False])
+            self.assertTrue(torch.equal(out.cpu(), summed.cpu()))
+            self.check_quant("norm", q, scale, q0, scale0)
+
+    def test_swiglu_quant(self):
+        for tokens in (1, 16, 2048):
+            x = torch.randn(tokens, 8704).bfloat16().npu()
+            q0, scale0 = npu.npu_dynamic_quant(npu.npu_swiglu(x))
+            q, scale = npu.npu_swiglu_quant(x, activate_left=True, quant_mode=1)
+            self.check_quant("swiglu", q, scale, q0, scale0)
+
+    def check_quant(self, op, q, scale, q0, scale0):
+        a, b = q.cpu().float() * scale.cpu()[:, None], q0.cpu().float() * scale0.cpu()[:, None]
+        cos = torch.cosine_similarity(a, b).min().item()
+        print(op, q.shape, "minimum cosine", cos, "int8 mismatch", (q != q0).float().mean().item(), flush=True)
+        self.assertGreater(cos, .999)
+
     def test_attention(self):
         s = self.s
         w = Full(torch.ones(256).bfloat16().npu(), torch.ones(256).bfloat16().npu())
