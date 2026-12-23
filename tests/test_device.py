@@ -11,6 +11,7 @@ import torch
 import torch_npu as npu
 
 from netinfer.graph import DecodeGraph
+from netinfer.kernels import swiglu
 from netinfer.model import delta, full, linear
 from netinfer.scheduler import Row, Step
 from netinfer.state import Batch, State, decode_input
@@ -51,7 +52,7 @@ class TestDevice(unittest.TestCase):
         for tokens in (1, 16, 2048):
             x = torch.randn(tokens, 8704).bfloat16().npu()
             q0, scale0 = npu.npu_dynamic_quant(npu.npu_swiglu(x))
-            q, scale = npu.npu_swiglu_quant(x, activate_left=True, quant_mode=1)
+            q, scale = swiglu(x)
             self.check_quant("swiglu", q, scale, q0, scale0)
 
     def check_quant(self, op, q, scale, q0, scale0):

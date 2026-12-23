@@ -77,3 +77,25 @@ def norm_gate(x, projection, weight):
     block = 32 if rows >= 1024 else 4
     _norm_gate[(triton.cdiv(rows, block),)](x, projection, weight, out, rows, block)
     return out
+
+
+@triton.jit
+def _swiglu(X, Y, S):
+    row = tl.program_id(0)
+    col = tl.arange(0, 4352)
+    gate = tl.load(X + row * 8704 + col).to(tl.float32)
+    up = tl.load(X + row * 8704 + 4352 + col).to(tl.float32)
+    value = (gate * tl.sigmoid(gate) * up).to(tl.bfloat16).to(tl.float32)
+    amax = tl.max(tl.abs(value), axis=0)
+    scale = amax / 127.
+    q = tl.extra.cann.libdevice.nearbyint(value / tl.where(amax == 0., 1., scale))
+    tl.store(Y + row * 4352 + col, q.to(tl.int8))
+    tl.store(S + row, scale)
+
+
+def swiglu(x):
+    # The packaged SwiGLU + quant op accepts at most 8192 input columns.
+    y = x.new_empty((x.shape[0], 4352), dtype=torch.int8)
+    scale = x.new_empty((x.shape[0],), dtype=torch.float32)
+    _swiglu[(x.shape[0],)](x, y, scale)
+    return y, scale

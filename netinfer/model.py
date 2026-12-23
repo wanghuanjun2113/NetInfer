@@ -19,9 +19,18 @@ ABI = 1
 SHARD = VOCAB // TP
 
 
-def linear(x, w: Matrix):
-    q, scale = npu.npu_dynamic_quant(x)
+def matmul(q, scale, w: Matrix):
     return npu.npu_quant_matmul(q, w.w, w.scale, pertoken_scale=scale, output_dtype=torch.bfloat16)
+
+
+def linear(x, w):
+    return matmul(*npu.npu_dynamic_quant(x), w)
+
+
+def project(x, residual, gamma, w):
+    q, _, residual, scale, _ = npu.npu_add_rms_norm_dynamic_quant(
+        x, residual, gamma, output_mask=[True, False])
+    return matmul(q, scale, w), residual
 
 
 def reduce(x):
@@ -97,18 +106,16 @@ def full(x, w, s: State, b: Batch, i: int):
 
 def layer(x, residual, w: Layer, s: State, b: Batch, i: int):
     if residual is None:
-        residual, x = x, npu.npu_rms_norm(x, w.before)[0]
+        x, residual = linear(npu.npu_rms_norm(x, w.before)[0], w.project), x
     else:
-        x, _, residual = npu.npu_add_rms_norm(x, residual, w.before)
-    x = linear(x, w.project)
+        x, residual = project(x, residual, w.before, w.project)
     if isinstance(w.attention, Delta):
         x = delta(x, w.attention, s, b, i - i // 4)
     else:
         x = full(x, w.attention, s, b, i // 4)
     x = reduce(linear(x, w.output))
-    x, _, residual = npu.npu_add_rms_norm(x, residual, w.after)
-    x = npu.npu_swiglu(linear(x, w.gate_up))
-    return reduce(linear(x, w.down)), residual
+    x, residual = project(x, residual, w.after, w.gate_up)
+    return reduce(matmul(*kernels.swiglu(x), w.down)), residual
 
 
 def mtp(s, b, ids, hidden):

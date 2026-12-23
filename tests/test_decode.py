@@ -34,7 +34,7 @@ def random_weights():
         attn = Full(fp(256), fp(256)) if full else Delta(fp(4, 2560), torch.zeros(12).npu(),
                                                           torch.zeros(12).npu(), fp(128))
         return Layer(fp(5120), fp(5120), matrix(5120, 3584 if full else 4128), attn,
-                     matrix(1536, 5120), matrix(5120, 1024), matrix(512, 5120))
+                     matrix(1536, 5120), matrix(5120, 8704), matrix(4352, 5120))
 
     draft = Draft(fp(5120), fp(5120), matrix(10240, 1280), layer(True), fp(5120))
     return Weights(fp(2048, 5120), (layer(False), layer(True)), fp(5120), fp(2048, 5120), draft)
