@@ -77,9 +77,14 @@ class TestEndpoints(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["usage"]["prompt_tokens"], 5)
         self.assertEqual(data["choices"][0]["message"]["content"], Tokens().decode([1, 2]))
         for body in [{"prompt": [1], "temperature": 0.5}, {"model": "other"},
-                     {"prompt": []}, {"prompt": [2], "max_tokens": 4097}]:
+                     {"prompt": []}, {"prompt": [2], "max_tokens": 4097},
+                     {"prompt": [1], "ignore_eos": "false"}, {"prompt": [1], "stream_options": []}]:
             resp = await self.client.post("/v1/completions", json=body)
             self.assertEqual(resp.status, 400)
+        for messages in ([], [None], [{"role": "user", "content": [{"type": "image"}]}]):
+            resp = await self.client.post("/v1/chat/completions", json={"messages": messages})
+            self.assertEqual(resp.status, 400)
+        self.assertFalse(self.service.queues)
 
     async def test_partial_final_group_metrics(self):
         # Verify two full draft groups. Clip the last group at the output budget.

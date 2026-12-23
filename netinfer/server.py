@@ -94,10 +94,22 @@ class Service:
             raise ValueError("expected model=netinfer")
         if body.get("temperature", 0) != 0 or body.get("n", 1) != 1 or body.get("stop"):
             raise ValueError("only greedy single-output decoding without stop strings is supported")
+        if any(type(body.get(key, False)) is not bool for key in ("stream", "return_token_ids", "ignore_eos")):
+            raise ValueError("stream, return_token_ids and ignore_eos must be booleans")
+        if not isinstance(body.get("stream_options", {}), dict):
+            raise ValueError("expected stream_options to be an object")
         if chat:
-            text = self.tokenizer.apply_chat_template(body["messages"], tokenize=False,
-                                                      add_generation_prompt=True,
-                                                      enable_thinking=body.get("chat_template_kwargs", {}).get("enable_thinking", False))
+            messages = body["messages"]
+            if not isinstance(messages, list) or not messages or not all(
+                isinstance(m, dict) and isinstance(m.get("role"), str) and isinstance(m.get("content"), str)
+                for m in messages
+            ):
+                raise ValueError("messages must contain a role and text content")
+            opts = body.get("chat_template_kwargs", {})
+            if not isinstance(opts, dict) or type(opts.get("enable_thinking", False)) is not bool:
+                raise ValueError("expected a boolean enable_thinking option")
+            text = self.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True,
+                                                      enable_thinking=opts.get("enable_thinking", False))
         else:
             text = body["prompt"]
         if isinstance(text, str):
