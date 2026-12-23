@@ -16,7 +16,7 @@ def generate(url, case, limit, fixed):
             "stream_options": {"include_usage": True}, "return_token_ids": True}
     request = urllib.request.Request(url + "/v1/completions", data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
-    text, ids, times, reason, usage = [], [], [], None, {}
+    text, ids, times, token_times, reason, usage = [], [], [], [], None, {}
     start = time.perf_counter()
     with urllib.request.urlopen(request, timeout=1800) as response:
         for line in response:
@@ -27,10 +27,13 @@ def generate(url, case, limit, fixed):
             data = json.loads(line[6:])
             if data.get("choices"):
                 ch = data["choices"][0]
+                now = time.perf_counter()
                 if ch["text"]:
-                    times.append(time.perf_counter())
+                    times.append(now)
                     text.append(ch["text"])
-                ids.extend(ch.get("token_ids") or [])
+                if ch.get("token_ids"):
+                    token_times.append(now)
+                    ids.extend(ch["token_ids"])
                 reason = ch.get("finish_reason") or reason
             if data.get("usage"):
                 usage = data["usage"]
@@ -41,9 +44,13 @@ def generate(url, case, limit, fixed):
         raise ValueError(f"token accounting error: {usage} vs {len(ids)} IDs")
     if not reason or not n:
         raise ValueError("no termination reason or tokens")
+    gaps = [(b - a) * 1000 for a, b in zip(token_times, token_times[1:])]
     return {"id": case["id"], "tokens": ids, "text": "".join(text), "finish": reason, "usage": usage,
             "ttft_ms": (times[0] - start) * 1000 if times else None,
             "tpot_ms": (times[-1] - times[0]) * 1000 / (n - 1) if times and n > 1 else None,
+            "id_ttft_ms": (token_times[0] - start) * 1000,
+            "id_tpot_ms": sum(gaps) / (n - 1) if n > 1 else None,
+            "id_chunks": len(token_times), "max_chunk_gap_ms": max(gaps, default=None),
             "e2e_ms": (time.perf_counter() - start) * 1000}
 
 
