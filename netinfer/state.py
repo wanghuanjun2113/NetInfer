@@ -22,7 +22,8 @@ class State:
         self.draft = torch.zeros((n, 1), device="npu", dtype=torch.int32)
         self.hidden = torch.zeros((n, 5120), device="npu", dtype=torch.bfloat16)
         # Each row gets its own scratch page for warmup and capture.
-        self.kv = [torch.empty((2, pages + n, PAGE, 1, 256), dtype=torch.bfloat16, device="npu")
+        # Physical page layout for FIA: one head, D1, position in page, D0.
+        self.kv = [torch.empty((2, pages + n, 1, 16, PAGE, 16), dtype=torch.bfloat16, device="npu")
                    for _ in range(16 + bool(drafts))]
         self.ssm = torch.zeros((48, n, 12, 128, 128), dtype=torch.float32, device="npu")
         # Double-buffer only tentative updates (128 correction, 128 key, 1 decay, 7 pad).

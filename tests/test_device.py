@@ -148,14 +148,22 @@ class TestDevice(unittest.TestCase):
         w = Full(torch.ones(256).bfloat16().npu(), torch.ones(256).bfloat16().npu())
         trig = torch.randn(43, 64).bfloat16().npu()
         addresses = torch.randperm(128*3)[:len(x)].npu()
-        target = torch.randn(2, 3, 128, 1, 256).bfloat16().npu()
-        expected = target.clone()
+        expected = torch.randn(2, 3, 128, 1, 256).bfloat16().npu()
+
+        def pages(t):
+            return t.view(2, 3, 128, 16, 16).transpose(2, 3).contiguous().unsqueeze(2)
+
+        initial = pages(expected)
         q, k, v, g = qkv(x, w, trig)
         npu.npu_scatter_pa_kv_cache(k, v, expected[0], expected[1], addresses, cache_mode="Norm")
-        actual, _, _, gate = qkv(x, w, trig, locations=addresses, cache=target)
-        self.assertTrue(torch.equal(expected.cpu(), target.cpu()))
-        self.assertTrue(torch.equal(q.cpu(), actual.cpu()))
-        self.assertTrue(torch.equal(g.cpu(), gate.cpu()))
+        for dense in (True, False):
+            target = initial.clone()
+            actual, keys, values, gate = qkv(x, w, trig, locations=addresses, cache=target, dense=dense)
+            self.assertTrue(torch.equal(pages(expected).cpu(), target.cpu()))
+            self.assertTrue(torch.equal(q.cpu(), actual.cpu()))
+            self.assertTrue(torch.equal(g.cpu(), gate.cpu()))
+            for returned, ref in zip((keys, values), (k, v) if dense else target, strict=True):
+                self.assertTrue(torch.equal(returned.cpu(), ref.cpu()))
         self.assertTrue(torch.equal((q * g.sigmoid()).flatten(1).cpu(), apply_gate(actual, gate).cpu()))
 
     def test_gdn(self):

@@ -17,7 +17,7 @@ from . import PAGE, TP, VOCAB, kernels
 from .state import Batch, State, half_batches, verify
 from .weights import Delta, Layer, Matrix
 
-ABI = 4
+ABI = 5
 SHARD = VOCAB // TP
 
 
@@ -157,22 +157,17 @@ def delta(x, w: Delta, s: State, b: Batch, i: int, scales=(None, None)):
 
 
 def full(x, w, s: State, b: Batch, i: int, scales=(None, None)):
-    kc, vc = s.kv[i]
     draft_prompt = i == 16 and b.prefill
     last_only = draft_prompt and not b.padded
     cold = b.cold and not last_only
-    if cold:
-        q, k, v, gate = kernels.qkv(x, w, b.trig, *scales)
-        npu.npu_scatter_pa_kv_cache(k, v, kc, vc, b.locations, cache_mode="Norm")
-    else:
-        q, k, v, gate = kernels.qkv(x, w, b.trig, *scales, b.locations, (kc, vc))
+    q, k, v, gate = kernels.qkv(x, w, b.trig, *scales, b.locations, s.kv[i], dense=cold)
     # The one-layer MTP needs K/V for all positions, but only the last query
     # of each prefill row is consumed. Keep absolute RoPE and full history.
     if last_only:
         q = q.index_select(0, b.last)
         gate = gate.index_select(0, b.last)
     causal = (b.prefill or b.width > 1) and not last_only
-    args = dict(query=q, key=k if cold else kc.flatten(2), value=v if cold else vc.flatten(2),
+    args = dict(query=q, key=k, value=v,
                 num_heads=6, num_key_value_heads=1, input_layout="TND", scale=1 / 16,
                 actual_seq_lengths=tuple(range(1, len(b.slots)+1)) if last_only else b.cu[1:],
                 actual_seq_lengths_kv=b.cu[1:] if cold else b.kv_lengths,

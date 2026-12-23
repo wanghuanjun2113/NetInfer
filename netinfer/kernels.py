@@ -5,11 +5,11 @@ import triton
 import triton.language as tl
 from triton.language.extra.cann.extension import extract_slice, insert_slice
 
-ABI = 4
+ABI = 5
 
 
 @triton.jit
-def _qkv(X, QW, KW, ROT, Q, K, V, G, SW, SA, LOC):
+def _qkv(X, QW, KW, ROT, Q, K, V, G, SW, SA, LOC, KD, VD):
     t = tl.program_id(0)
     pairs = tl.load(X + t * 3584 + tl.arange(0, 3584)).reshape(7, 512)
     if SW is not None:
@@ -29,25 +29,35 @@ def _qkv(X, QW, KW, ROT, Q, K, V, G, SW, SA, LOC):
     y = insert_slice(y, u * cos - v * sin, (0, 0), (7, 32), (1, 1))
     y = insert_slice(y, u * sin + v * cos, (0, 32), (7, 32), (1, 1))
     q = t * 1536 + tl.arange(0, 1536)
-    position = t if LOC is None else tl.load(LOC + t).to(tl.int32)
-    k = position * 256 + d
+    key = extract_slice(y, (6, 0), (1, 256), (1, 1))
+    value = extract_slice(other, (6, 0), (1, 256), (1, 1))
     tl.store(Q + q, extract_slice(y, (0, 0), (6, 256), (1, 1)).reshape(1536))
     tl.store(G + q, extract_slice(other, (0, 0), (6, 256), (1, 1)).reshape(1536))
-    tl.store(K + k, extract_slice(y, (6, 0), (1, 256), (1, 1)).reshape(256))
-    tl.store(V + k, extract_slice(other, (6, 0), (1, 256), (1, 1)).reshape(256))
+    if LOC is not None:
+        # Store the 16 feature groups directly into one physical 128-token page.
+        pos = tl.load(LOC + t).to(tl.int32)
+        base = (pos // 128) * 32768 + (pos % 128) * 16
+        addr = base + tl.arange(0, 16)[:, None] * 2048 + tl.arange(0, 16)[None, :]
+        tl.store(K + addr, key.reshape(16, 16))
+        tl.store(V + addr, value.reshape(16, 16))
+    if KD is not None:
+        tl.store(KD + t * 256 + d, key.reshape(256))
+        tl.store(VD + t * 256 + d, value.reshape(256))
 
 
-def qkv(x, norm, trig, sw=None, sa=None, locations=None, cache=None):
+def qkv(x, norm, trig, sw=None, sa=None, locations=None, cache=None, dense=False):
     n = x.shape[0]
     q = x.new_empty((n, 6, 256), dtype=torch.bfloat16)
-    if locations is None:
+    kc, vc = cache if cache is not None else (None, None)
+    if dense or locations is None:
         k = x.new_empty((n, 1, 256), dtype=torch.bfloat16)
         v = torch.empty_like(k)
     else:
-        k, v = cache
+        k = v = None
     gate = torch.empty_like(q)
-    _qkv[(n,)](x, norm.q, norm.k, trig, q, k, v, gate, sw, sa, locations)
-    return q, k, v, gate
+    _qkv[(n,)](x, norm.q, norm.k, trig, q, kc, vc, gate, sw, sa, locations, k, v)
+    # A cold prefill also reads K and V in the original dense token order.
+    return (q, k, v, gate) if k is not None else (q, kc, vc, gate)
 
 
 @triton.jit
