@@ -7,7 +7,9 @@ import torch_npu as npu
 from fla_npu.ops.ascendc import (
     causal_conv1d_fn,
     causal_conv1d_update,
-    chunk_gated_delta_rule_fwd,
+    chunk_fwd_h,
+    chunk_fwd_o,
+    chunk_gated_delta_rule_fwd_prepare,
     recurrent_gated_delta_rule,
 )
 
@@ -37,9 +39,21 @@ def scatter_sum(x, group=None):
     return local
 
 
-def row(q, scale, w, sp, small):
+def prefetch(stream, after, matrix, mib):
+    """Read part of the next NZ weight while the main stream computes the current output."""
+    if stream is None or matrix is None:
+        return
+    stream.wait_stream(torch.npu.current_stream())
+    with torch.npu.stream(stream):
+        w = matrix.w
+        src = w if w.is_contiguous() else w.T
+        npu.npu_prefetch(src, after, min(mib << 20, w.numel() * w.element_size()))
+
+
+def row(q, scale, w, sp, small, stream, upcoming, mib):
     if small:
         acc = npu.npu_quant_matmul(q, w.w, w.scale, output_dtype=torch.int32)
+        prefetch(stream, acc, upcoming, mib)
         return reduce(kernels.rescale(acc, w.scale, scale))
     return (scatter_sum if sp else reduce)(matmul(q, scale, w))
 
@@ -111,20 +125,22 @@ def delta(x, w: Delta, s: State, b: Batch, i: int, scales=(None, None)):
                                       query_start_loc=b.starts, cache_indices=b.slots,
                                       has_initial_state=b.initial, activation="silu", head_num=20)
         q, k, v = (part.unsqueeze(0) for part in packed.split((4, 4, 12), dim=0))
-        decay, beta = kernels.gates(x, w, b.tail)
+        decay, beta = kernels.gates(x, w, b.tail, headed=True)
         # The FLA prefill kernel returns a new final state. Fresh rows never read a previous occupant.
         initial = s.zero_state[:len(b.rows)] if b.cold else recurrent.index_select(0, b.state_ids)
         if b.mixed:
             initial.masked_fill_(~b.initial[:, None, None, None], 0.)
         if not b.cold:
             initial = initial.transpose(-1, -2).contiguous()
-        out, final, *_ = chunk_gated_delta_rule_fwd(
-            q, k, v, decay, beta, initial_state=initial,
-            output_final_state=True, chunk_size=64, cu_seqlens=b.cu, chunk_indices=b.chunks,
-            scale=128 ** -0.5, layout="BNSD", use_qk_l2norm_in_kernel=True,
-            disable_recompute=False, state_v_first=False)
+        args = dict(cu_seqlens=b.cu, chunk_indices=b.chunks, chunk_size=64)
+        # Keep the per-head layout across preparation, recurrence and output.
+        q, k, _, _, _, g, wy, u, _ = chunk_gated_delta_rule_fwd_prepare(
+            q, k, v, decay, beta, use_qk_l2norm_in_kernel=True, output_a=False, **args)
+        history, updated, final = chunk_fwd_h(k, wy, u, g=g, initial_state=initial,
+                                              output_final_state=True, **args)
+        out = chunk_fwd_o(q, k, updated, history, 128 ** -0.5, g=g, output_layout="BNSD", **args)
         recurrent.index_copy_(0, b.state_ids, final.transpose(-1, -2).contiguous().to(recurrent.dtype))
-        return kernels.norm_gate(out, x, w.norm, tail=b.tail)
+        return kernels.norm_gate(out, x, w.norm, tail=b.tail, headed=True)
     else:
         mixed = x[:, :2560].contiguous()
         packed = causal_conv1d_update(
@@ -175,6 +191,8 @@ def full(x, w, s: State, b: Batch, i: int, scales=(None, None)):
 
 def layer(x, residual, w: Layer, s: State, b: Batch, i: int, sp=None):
     gdn = isinstance(w.attention, Delta)
+    stream = s.transfer if not b.prefill and s.width > 1 else None
+    gate, down, proj = (28, 16, 20) if len(x) > 32 else (20, 10, 16)
     q, scale, residual = norm_quant(x, residual, w.before, gdn)
     # Fold W8 scales into the consumer where cheaper than the native epilogue.
     direct = not b.prefill and (not gdn or s.width > 1) and len(q) <= (32 if gdn else 128)
@@ -184,6 +202,7 @@ def layer(x, residual, w: Layer, s: State, b: Batch, i: int, sp=None):
     else:
         x = column(q, scale, w.project, sp)
         scales = None, None
+    prefetch(stream, x, w.output, 8)
     if gdn:
         x = delta(x, w.attention, s, b, i - i // 4, scales)
     else:
@@ -191,15 +210,17 @@ def layer(x, residual, w: Layer, s: State, b: Batch, i: int, sp=None):
         if i == 64 and b.prefill:
             residual = residual.index_select(0, b.last)
     small = not b.prefill and len(x) <= 128
-    x = row(*npu.npu_dynamic_quant(x), w.output, sp, small)
+    x = row(*npu.npu_dynamic_quant(x), w.output, sp, small, stream, w.gate_up, gate)
     q, scale, residual = norm_quant(x, residual, w.after)
     if small:
         acc = npu.npu_quant_matmul(q, w.gate_up.w, w.gate_up.scale, output_dtype=torch.int32)
+        prefetch(stream, acc, w.down, down)
         ff = kernels.swiglu(acc, w.gate_up.scale, scale, paired=w.gate_up.paired)
     else:
         x = column(q, scale, w.gate_up, sp)
         ff = npu.npu_dynamic_quant(npu.npu_swiglu(x)) if b.prefill else kernels.swiglu(x)
-    return row(*ff, w.down, sp, small), residual
+    next_matrix = s.weights.layers[i + 1].project if i + 1 < len(s.weights.layers) else None
+    return row(*ff, w.down, sp, small, stream, next_matrix, proj), residual
 
 
 def draft_projection(s, ids, hidden):
@@ -347,4 +368,7 @@ def forward(s: State, b: Batch):
         b.capture.verified = torch.npu.ExternalEvent()
         b.capture.verified.record()
     propose(s, b, hidden, target, last)
+    # A graph must finish all work it forks onto the transfer stream.
+    if s.transfer is not None:
+        torch.npu.current_stream().wait_stream(s.transfer)
     return tokens

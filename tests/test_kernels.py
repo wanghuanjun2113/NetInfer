@@ -51,11 +51,17 @@ class KernelTest(unittest.TestCase):
             g, beta = kernels.gates(proj.to(self.device), w)
             self.check(g[0], -a.exp() * F.softplus(proj[:, 4108:4120].float() + dt))
             self.check(beta[0], proj[:, 4096:4108].float().sigmoid().bfloat16())
+            by_head = kernels.gates(proj.to(self.device), w, headed=True)
+            for actual, control in zip(by_head, (g, beta), strict=True):
+                self.assertTrue(torch.equal(actual.cpu(), control.transpose(1, 2).cpu()))
             norm = torch.randn(128).bfloat16()
             o = kernels.norm_gate(y.to(self.device), proj.to(self.device), norm.to(self.device))
             expected = F.rms_norm(y.float(), (128,), norm.float(), eps=1.e-6)
             expected *= F.silu(proj[:, 2560:4096].reshape(n, 12, 128).float())
             self.check(o, expected.view(n, 1536).bfloat16())
+            heads = y.to(self.device).transpose(0, 1).contiguous()[None]
+            actual = kernels.norm_gate(heads, proj.to(self.device), norm.to(self.device), headed=True)
+            self.assertTrue(torch.equal(o.cpu(), actual.cpu()))
 
     def test_replay_with_reordered_slots_and_rejected_tails(self):
         # The reference saves the actual state after each accepted prefix. The

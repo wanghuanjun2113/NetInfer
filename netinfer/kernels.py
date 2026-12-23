@@ -74,7 +74,7 @@ def _shift(t, n, TAIL):
 
 
 @triton.jit(do_not_specialize=["n"])
-def _gates(X, A, DT, G, B, n, TAIL):
+def _gates(X, A, DT, G, B, n, TAIL, HEAD: tl.constexpr):
     t = tl.program_id(0) * 64 + tl.arange(0, 64)[:, None]
     h = tl.arange(0, 16)[None, :]
     p = t * 4128 + 4096 + h
@@ -90,24 +90,40 @@ def _gates(X, A, DT, G, B, n, TAIL):
         decay = tl.where(t <= last, decay, 0.)
         beta = tl.where(t <= last, beta, 0.)
         dst = _shift(t, n, TAIL)
-    tl.store(G + dst * 12 + h, decay, valid)
-    tl.store(B + dst * 12 + h, beta, valid)
+    if HEAD:
+        # Compute offsets in output order. Transposing the index expression
+        # itself produced wrong addresses on this Triton Ascend build.
+        head = tl.arange(0, 16)[:, None]
+        pos = tl.program_id(0) * 64 + tl.arange(0, 64)[None, :]
+        mask = (head < 12) & (pos < n)
+        tl.store(G + head * n + pos, tl.trans(decay), mask)
+        tl.store(B + head * n + pos, tl.trans(beta), mask)
+    else:
+        tl.store(G + dst * 12 + h, decay, valid)
+        tl.store(B + dst * 12 + h, beta, valid)
 
 
-def gates(x, w, tail=None):
+def gates(x, w, tail=None, headed=False):
     n = x.shape[0]
-    g, beta = x.new_empty((1, n, 12), dtype=torch.float32), x.new_empty((1, n, 12))
-    _gates[(triton.cdiv(n, 64),)](x, w.log_a, w.bias, g, beta, n, tail)
+    # A rotated, padded tail is cheaper to store sequentially and transpose once.
+    direct = headed and tail is None
+    shape = (1, 12, n) if direct else (1, n, 12)
+    g, beta = x.new_empty(shape, dtype=torch.float32), x.new_empty(shape)
+    _gates[(triton.cdiv(n, 64),)](x, w.log_a, w.bias, g, beta, n, tail, direct)
+    if headed and not direct:
+        return g.transpose(1, 2).contiguous(), beta.transpose(1, 2).contiguous()
     return g, beta
 
 
 @triton.jit(do_not_specialize=["rows"])
-def _norm_gate(X, PROJ, W, OUT, rows, SW, SA, TAIL, BLOCK: tl.constexpr):
+def _norm_gate(X, PROJ, W, OUT, rows, SW, SA, TAIL, BLOCK: tl.constexpr, HEAD: tl.constexpr):
     row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)[:, None]
     d = tl.arange(0, 128)[None, :]
     source = row
     if TAIL is not None:
         source = _shift(row // 12, rows // 12, TAIL) * 12 + row % 12
+    if HEAD:
+        source = source % 12 * (rows // 12) + source // 12
     x = tl.load(X + source * 128 + d, row < rows, 0.).to(tl.float32)
     z = tl.load(PROJ + row // 12 * 4128 + 2560 + row % 12 * 128 + d, row < rows, 0.).to(tl.float32)
     if SW is not None:
@@ -118,11 +134,11 @@ def _norm_gate(X, PROJ, W, OUT, rows, SW, SA, TAIL, BLOCK: tl.constexpr):
     tl.store(OUT + row * 128 + d, x * inv[:, None] * w * (z * tl.sigmoid(z)), row < rows)
 
 
-def norm_gate(x, projection, weight, sw=None, sa=None, tail=None):
+def norm_gate(x, projection, weight, sw=None, sa=None, tail=None, headed=False):
     rows = projection.shape[0] * 12
     out = x.new_empty((projection.shape[0], 1536))
     block = 32 if rows >= 1024 else 4
-    _norm_gate[(triton.cdiv(rows, block),)](x, projection, weight, out, rows, sw, sa, tail, block)
+    _norm_gate[(triton.cdiv(rows, block),)](x, projection, weight, out, rows, sw, sa, tail, block, headed)
     return out
 
 

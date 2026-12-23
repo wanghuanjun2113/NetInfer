@@ -47,6 +47,7 @@ class TestDecode(unittest.TestCase):
         torch.npu.config.allow_internal_format = True
         torch.manual_seed(3008)
         s = State(0, random_weights(), pages=32, drafts=6)
+        s.transfer = torch.npu.Stream()
         s.table[:, 0] = s.scratch
         pre = Step(True, (Row(1, 0, [1] * 125, (0, 1)), Row(2, 0, [55] * 132, (7, 5))))
         with patch.object(model, "reduce", lambda x: x), \
@@ -75,6 +76,8 @@ class TestDecode(unittest.TestCase):
                         sequence[i].extend(out[i])
                 return sequence
 
+            stream, s.transfer = s.transfer, None
             baseline = tokens(False)
+            s.transfer = stream
             self.assertEqual(tokens(True), baseline)
             print("eager and graph agree", baseline, flush=True)
