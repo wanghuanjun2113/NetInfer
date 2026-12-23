@@ -16,7 +16,7 @@ import torch
 import torch_npu
 
 from netinfer import model
-from netinfer.graph import DecodeGraph
+from netinfer.graph import Runner
 from netinfer.scheduler import Row, Step
 from netinfer.state import Batch, State, decode_input
 from netinfer.weights import Delta, Draft, Full, Layer, Matrix, Weights
@@ -52,23 +52,24 @@ class TestDecode(unittest.TestCase):
         with patch.object(model, "reduce", lambda x: x), \
                 patch.object(model, "gather", lambda x: torch.stack([x] * 4)), \
                 patch.object(model, "SHARD", 2048):
-            graph = DecodeGraph(s, model.forward, 2, torch.npu.graph_pool_handle(),
-                                torch.npu.Stream(), torch.npu.Stream())
+            runner = Runner(s, model.forward, True, adaptive=True)
+            buffers = runner.graphs[4, 1].workspaces
+            self.assertEqual(len({w.data_ptr() for w in buffers.values()}), 1)
 
             def tokens(captured):
                 s.admit(pre)
                 out = model.forward(s, Batch(s, pre)).tolist()
                 pos = [125, 132]
                 sequence = [list(t) for t in out]
-                for _ in range(6):
-                    step = Step(False, tuple(Row(i + 1, p, [out[i][-1]], accepted=len(out[i]))
-                                             for i, p in enumerate(pos)))
+                for n, width in ((2, 4), (1, 7), (2, 7), (2, 4), (1, 4), (2, 7)):
+                    selected = tuple(Row(i + 1, pos[i], [out[i][-1]], accepted=len(out[i])) for i in range(n))
+                    step = Step(False, selected, width)
                     if captured:
-                        y = graph.replay(s, model.forward, step)
+                        y = runner(step)
                     else:
-                        y = model.forward(s, Batch(s, step, decode_input(step, 2).npu()))
-                    out = [[t for t in row if t >= 0] for row in y.tolist()]
-                    for i in range(2):
+                        y = model.forward(s, Batch(s, step, decode_input(step, n).npu()))
+                    out[:n] = [[t for t in row if t >= 0] for row in y.tolist()]
+                    for i in range(n):
                         pos[i] += len(out[i])
                         sequence[i].extend(out[i])
                 return sequence

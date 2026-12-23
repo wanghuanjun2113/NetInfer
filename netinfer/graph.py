@@ -8,11 +8,11 @@ from .state import Batch, State, decode_input
 
 
 class DecodeGraph:
-    def __init__(self, state: State, forward, size, pool, stream, update_stream, width=0):
+    def __init__(self, state: State, forward, size, pool, stream, update_stream, width=0, workspaces=None):
         self.size = size
         self.width = width or state.width
         self.tasks = []
-        self.workspaces = {}
+        self.workspaces = workspaces if workspaces is not None else {}
         self.update_stream = update_stream
         sample = Step(False, tuple(Row(j + 1, 0, [42]) for j in range(size)), self.width)
         self.inputs = decode_input(sample, size).npu()
@@ -31,11 +31,16 @@ class DecodeGraph:
 
     def attention(self, args):
         q = args["query"]
-        tokens = q.shape[0]
-        if tokens not in self.workspaces:
-            self.workspaces[tokens] = npu._npu_fused_infer_attention_score_get_max_workspace(**args)
+        shape = self.size, q.shape[0]
+        if shape not in self.workspaces:
+            # All attention calls on this rank run serially. Query the size for
+            # every distinct shape but never replace a captured buffer in place.
+            requested = npu._npu_fused_infer_attention_score_get_max_workspace(**args)
+            self.workspaces[shape] = next(
+                (buf for buf in self.workspaces.values()
+                 if buf.dtype == requested.dtype and buf.numel() >= requested.numel()), requested)
         out = torch.empty_like(q)
-        args.update(workspace=self.workspaces[tokens], out=[out, q.new_empty(1)])
+        args.update(workspace=self.workspaces[shape], out=[out, q.new_empty(1)])
         stream = torch.npu.current_stream()
         ready = torch.npu.ExternalEvent()
         ready.wait(stream)
@@ -71,10 +76,12 @@ class Runner:
             state.table[:, 0] = state.scratch
             stream, update = torch.npu.Stream(), torch.npu.Stream()
             pool = torch.npu.graph_pool_handle()
+            workspaces = {}
             torch.npu.synchronize()
             for width in ((state.width, 4) if adaptive else (state.width,)):
                 for size in (16, 8, 4, 2, 1):
-                    self.graphs[width, size] = DecodeGraph(state, forward, size, pool, stream, update, width)
+                    self.graphs[width, size] = DecodeGraph(state, forward, size, pool, stream, update, width,
+                                                           workspaces)
             torch.npu.synchronize()
 
     def __call__(self, step):
