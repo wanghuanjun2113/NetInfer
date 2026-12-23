@@ -37,13 +37,15 @@ class Service:
                 if item is None:
                     reload = True
                     continue
-                scheduler.submit(item)
+                if item.id in self.queues:
+                    scheduler.submit(item)
             while not reload and not self.pending.empty():
                 item = self.pending.get_nowait()
                 if item is None:
                     reload = True
                     break
-                scheduler.submit(item)
+                if item.id in self.queues:
+                    scheduler.submit(item)
             for rid in self.cancelled:
                 scheduler.cancel(rid)
             self.cancelled.clear()

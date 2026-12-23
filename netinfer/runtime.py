@@ -1,6 +1,7 @@
 """One coordinator and four isolated rank processes. Changes only run between requests."""
 
 import hashlib
+import inspect
 import linecache
 import multiprocessing as mp
 import socket
@@ -44,6 +45,7 @@ def stage(code):
     kernels, model = modules
     if model.ABI != 1 or not callable(model.forward):
         raise ValueError("incompatible model ABI")
+    inspect.signature(model.forward).bind(None, None)
     model.kernels = kernels
     return digest, model.forward
 
@@ -53,12 +55,14 @@ def probe(run):
     first = [248045, 846, 198, 17, 10, 17, 28, 248046, 198, 248045, 74455, 198]
     tokens = run(Step(True, (Row(1, 0, first, (0,)),)))[0].tolist()
     accepted = 1
-    for _ in range(3):
+    while len(tokens) < 8:
         row = Row(1, len(first) + len(tokens) - 1, [tokens[-1]], accepted=accepted)
         more = [i for i in run(Step(False, (row,)))[0].tolist() if i >= 0]
+        if not more:
+            raise RuntimeError("no verified output from probe")
         accepted = len(more)
         tokens.extend(more)
-    return tokens
+    return tokens[:8]
 
 
 def worker(rank, port, config, channel):

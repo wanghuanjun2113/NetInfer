@@ -8,7 +8,7 @@ from unittest.mock import patch
 from aiohttp.test_utils import TestClient, TestServer
 from tokenizers import Tokenizer, models
 
-from netinfer.runtime import Config, Pool, stage
+from netinfer.runtime import Config, Pool, probe, stage
 from netinfer.server import Service
 
 
@@ -118,10 +118,24 @@ class TestChanges(unittest.TestCase):
             stage((b"", b"ABI=2"))
         with self.assertRaises(SyntaxError):
             stage((b"", b"foo("))
+        with self.assertRaises(TypeError):
+            stage((b"", b"ABI=1\ndef forward():pass"))
         self.assertEqual(run(), 2)
 
+    def test_probe_checks_fixed_output_not_fixed_steps(self):
+        import torch
+
+        for width in (1, 2, 4, 7):
+            def run(step):
+                if step.prefill:
+                    return torch.tensor([[0]])
+                seed = step.rows[0].ids[0]
+                return torch.arange(seed + 1, seed + width + 1)[None, :]
+
+            self.assertEqual(probe(run), list(range(8)))
+
     def test_no_partial_commit(self):
-        code = b"k=1", b"ABI=1\ndef forward():return 1"
+        code = b"k=1", b"ABI=1\ndef forward(s,b):return 1"
         digest, _ = stage(code)
         pool = Pool(Config(Path("/unused")))
         pool.reference = [7]
