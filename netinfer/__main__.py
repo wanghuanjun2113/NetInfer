@@ -10,7 +10,7 @@ def main():
     parser.add_argument("model", type=Path)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", default=8000, type=int)
-    parser.add_argument("--drafts", type=int, choices=[0, 1, 2, 3], default=1)
+    parser.add_argument("--drafts", type=int, choices=range(7), default=1)
     parser.add_argument("--chunk", type=int, choices=[2048, 4096, 8192, 16384], default=8192)
     parser.add_argument("--pages", default=6144, type=int)
     parser.add_argument("--eager", action="store_true")

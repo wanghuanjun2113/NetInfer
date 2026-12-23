@@ -75,7 +75,7 @@ class TestLayout(unittest.TestCase):
             self.assertEqual(draft.locations.tolist(), b.locations[j::4].tolist())
 
     def test_all_rejection_points(self):
-        for width in (2, 3, 4):
+        for width in range(2, 8):
             inputs = torch.arange(width).repeat(width, 1)
             target = inputs + 1
             for i in range(width - 1):

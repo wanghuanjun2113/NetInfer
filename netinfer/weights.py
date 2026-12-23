@@ -68,6 +68,7 @@ class Draft(NamedTuple):
     fc: Matrix
     layer: Layer
     norm: torch.Tensor
+    head: Matrix
 
 
 class Weights(NamedTuple):
@@ -105,7 +106,10 @@ def load(path: Path, rank: int, drafts: int) -> Weights:
             if pad := -w.shape[0] % 32:
                 w = torch.nn.functional.pad(w, (0, 0, 0, pad))
                 s = torch.nn.functional.pad(s, (0, pad))
-            nz = torch_npu.npu_format_cast(w.npu().T.contiguous(), 29)
+            if row:
+                nz = torch_npu.npu_format_cast(w.npu().T.contiguous(), 29)
+            else:
+                nz = torch_npu.npu_format_cast(w.npu(), 29).T
             return Matrix(nz, s.bfloat16().npu())
 
         def layer(base, full):
@@ -130,9 +134,12 @@ def load(path: Path, rank: int, drafts: int) -> Weights:
         root = "model.language_model."
         emb = shard(get(root + "embed_tokens.weight"), rank).npu()
         layers = tuple(layer(f"{root}layers.{i}.", i % 4 == 3) for i in range(64))
-        head = torch_npu.npu_format_cast(shard(get("lm_head.weight"), rank).npu(), 29)
+        head = shard(get("lm_head.weight"), rank).npu()
         mtp = None
         if drafts:
+            # This approximation is only used to propose tokens. Verification keeps the original BF16 head.
+            q, scales = torch_npu.npu_dynamic_quant(head)
+            draft_head = Matrix(torch_npu.npu_format_cast(q.T.contiguous(), 29), scales.bfloat16())
             mtp = Draft(norm("mtp.pre_fc_norm_embedding"), norm("mtp.pre_fc_norm_hidden"),
-                        linear("mtp.fc"), layer("mtp.layers.0.", True), norm("mtp.norm"))
-        return Weights(emb, layers, norm(root + "norm"), head, mtp)
+                        linear("mtp.fc"), layer("mtp.layers.0.", True), norm("mtp.norm"), draft_head)
+        return Weights(emb, layers, norm(root + "norm"), torch_npu.npu_format_cast(head, 29), mtp)

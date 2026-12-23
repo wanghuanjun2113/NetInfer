@@ -50,9 +50,10 @@ def embed(s: State, ids):
     return reduce(hidden.masked_fill(((local < 0) | (local >= SHARD))[:, None], 0))
 
 
-def greedy(s: State, hidden):
+def greedy(s: State, hidden, draft=False):
     # Exchange two scalars per token and rank. Ties go to the lowest global ID.
-    score, idx = F.linear(hidden, s.weights.head).max(dim=1)
+    logits = linear(hidden, s.weights.draft.head) if draft else F.linear(hidden, s.weights.head)
+    score, idx = logits.max(dim=1)
     best = gather(torch.stack((score.float(), idx.float() + s.rank * SHARD)))
     rank = best[:, 0].argmax(dim=0, keepdim=True)
     return best[:, 1].gather(0, rank).flatten().int()
@@ -115,7 +116,8 @@ def layer(x, residual, w: Layer, s: State, b: Batch, i: int):
         x = full(x, w.attention, s, b, i // 4)
     x = reduce(linear(x, w.output))
     x, residual = project(x, residual, w.after, w.gate_up)
-    return reduce(matmul(*kernels.swiglu(x), w.down)), residual
+    down = linear(npu.npu_swiglu(x), w.down) if b.prefill else matmul(*kernels.swiglu(x), w.down)
+    return reduce(down), residual
 
 
 def mtp(s, b, ids, hidden):
@@ -137,7 +139,7 @@ def propose(s: State, b: Batch, hidden, target, last):
     h = mtp(s, b, ids, hidden).index_select(0, last)
     if s.width > 2:
         s.hidden.index_copy_(0, b.slots.long(), h)
-    s.draft.index_copy_(0, b.slots.long(), greedy(s, h)[:, None])
+    s.draft.index_copy_(0, b.slots.long(), greedy(s, h, draft=True)[:, None])
 
 
 def forward(s: State, b: Batch):
@@ -148,7 +150,7 @@ def forward(s: State, b: Batch):
         h = s.hidden.index_select(0, b.slots)
         for offset in range(s.width - 2):
             h = mtp(s, b.draft_step(offset), ids[-1].contiguous(), h)
-            ids.append(greedy(s, h))
+            ids.append(greedy(s, h, draft=True))
         b.ids = torch.stack(ids, dim=1).flatten()
     x, residual = embed(s, b.ids), None
     for i, w in enumerate(s.weights.layers):

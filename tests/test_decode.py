@@ -36,7 +36,7 @@ def random_weights():
         return Layer(fp(5120), fp(5120), matrix(5120, 3584 if full else 4128), attn,
                      matrix(1536, 5120), matrix(5120, 8704), matrix(4352, 5120))
 
-    draft = Draft(fp(5120), fp(5120), matrix(10240, 1280), layer(True), fp(5120))
+    draft = Draft(fp(5120), fp(5120), matrix(10240, 1280), layer(True), fp(5120), matrix(5120, 2048))
     return Weights(fp(2048, 5120), (layer(False), layer(True)), fp(5120), fp(2048, 5120), draft)
 
 
@@ -46,7 +46,7 @@ class TestDecode(unittest.TestCase):
         torch.npu.set_device(0)
         torch.npu.config.allow_internal_format = True
         torch.manual_seed(3008)
-        s = State(0, random_weights(), pages=32, drafts=3)
+        s = State(0, random_weights(), pages=32, drafts=6)
         pre = Step(True, (Row(1, 0, [1] * 125, (0, 1)), Row(2, 0, [55] * 132, (7, 5))))
         with patch.object(model, "reduce", lambda x: x), \
                 patch.object(model, "gather", lambda x: torch.stack([x] * 4)), \

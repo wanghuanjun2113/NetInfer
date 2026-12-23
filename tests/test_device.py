@@ -54,6 +54,8 @@ class TestDevice(unittest.TestCase):
             q0, scale0 = npu.npu_dynamic_quant(npu.npu_swiglu(x))
             q, scale = swiglu(x)
             self.check_quant("swiglu", q, scale, q0, scale0)
+            q, scale = npu.npu_dequant_swiglu_quant(x, activate_left=True, quant_mode=1)
+            self.check_quant("dequant_swiglu", q, scale, q0, scale0)
 
     def check_quant(self, op, q, scale, q0, scale0):
         a, b = q.cpu().float() * scale.cpu()[:, None], q0.cpu().float() * scale0.cpu()[:, None]
@@ -103,3 +105,30 @@ class TestDevice(unittest.TestCase):
         print("prefill vs recurrent min cosine", cos.min().item(), flush=True)
         self.assertGreater(cos.min().item(), .98)
         torch.testing.assert_close(first[1], second[0], atol=.001, rtol=.01)
+
+    def test_rejected_history(self):
+        w = Delta(torch.randn(4, 2560).bfloat16().npu(), torch.full((12,), -2.).npu(),
+                  torch.zeros(12).npu(), torch.ones(128).bfloat16().npu())
+        for width in (4, 7):
+            s = State(0, None, pages=32, drafts=width - 1)
+            x = torch.randn(160, 4128).bfloat16().npu()
+            initial = Step(True, (Row(1, 0, [1] * 160, (0, 1)),))
+            s.admit(initial)
+            ref = delta(x, w, s, Batch(s, initial), 0).cpu().float()
+            scores = []
+            for accepted in range(1, width + 1):
+                pre = Step(True, (Row(2, 0, [0] * 125, (2, 3)),))
+                s.admit(pre)
+                delta(x[:125], w, s, Batch(s, pre), 0)
+                # Poison the rejected suffix, including the state on the other side of page 0.
+                proposed = x[125:125 + width].clone()
+                proposed[accepted:].mul_(-10.)
+                step = Step(False, (Row(2, 125, [11]),))
+                delta(proposed, w, s, Batch(s, step, decode_input(step, 1).npu()), 0)
+                start = 125 + accepted
+                step = Step(False, (Row(2, start, [33], accepted=accepted),))
+                out = delta(x[start:start + width], w, s, Batch(s, step, decode_input(step, 1).npu()), 0)
+                scores.append(torch.cosine_similarity(out.cpu().float(), ref[start:start + width]).min().item())
+            print("verify width", width, "cosines", scores, flush=True)
+            self.assertGreater(min(scores), .98)
+            del s
