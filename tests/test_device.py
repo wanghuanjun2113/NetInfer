@@ -11,7 +11,7 @@ import torch
 import torch_npu as npu
 
 from netinfer.graph import DecodeGraph, PromptGraph
-from netinfer.kernels import rescale, swiglu
+from netinfer.kernels import norm_gate, prepare_gdn, qkv, rescale, swiglu
 from netinfer.model import delta, full, half_batches, linear
 from netinfer.scheduler import Row, Step
 from netinfer.state import Batch, State, decode_input
@@ -72,6 +72,37 @@ class TestDevice(unittest.TestCase):
                     q0, s0 = swiglu(expected)
                     self.assertTrue(torch.equal(q.cpu(), q0.cpu()))
                     self.assertTrue(torch.equal(s.cpu(), s0.cpu()))
+
+    def test_attention_epilogue(self):
+        def inputs(n, columns):
+            a = torch.rand(n, device="npu") / 64
+            w = torch.rand(columns, device="npu").bfloat16() / 256
+            acc = torch.randint(-200000, 200000, (n, columns), device="npu", dtype=torch.int32)
+            return acc, w, a, (acc.float() * (w.float() * a[:, None])).bfloat16()
+
+        def bf(*dims):
+            return torch.randn(*dims, device="npu", dtype=torch.bfloat16)
+
+        full = Full(bf(256), bf(256))
+        for n in (1, 7, 64, 128):
+            acc, w, a, ref = inputs(n, 3584)
+            trig = bf(n, 64)
+            for raw, fused in zip(qkv(ref, full, trig), qkv(acc, full, trig, w, a), strict=True):
+                self.assertTrue(torch.equal(raw.cpu(), fused.cpu()))
+
+        gdn = Delta(bf(4, 2560), torch.full((12,), -2., device="npu"), torch.zeros(12, device="npu"), bf(128))
+        slots = torch.tensor([2, 1], device="npu", dtype=torch.int32)
+        for width in (4, 7):
+            acc, w, a, ref = inputs(2 * width, 4128)
+            conv = bf(3, 9, 2560)
+            other = conv.clone()
+            x, gate = prepare_gdn(ref, gdn, conv, slots, slots, width)
+            y, fused = prepare_gdn(acc, gdn, other, slots, slots, width, w, a)
+            self.assertTrue(torch.equal(conv.cpu(), other.cpu()))
+            self.assertTrue(torch.equal(x.cpu(), y.cpu()))
+            self.assertTrue(torch.equal(gate[..., :12].cpu(), fused[..., :12].cpu()))
+            z = bf(2 * width, 12, 128)
+            self.assertTrue(torch.equal(norm_gate(z, ref, gdn.norm).cpu(), norm_gate(z, acc, gdn.norm, w, a).cpu()))
 
     def check_quant(self, op, q, scale, q0, scale0):
         a, b = q.cpu().float() * scale.cpu()[:, None], q0.cpu().float() * scale0.cpu()[:, None]

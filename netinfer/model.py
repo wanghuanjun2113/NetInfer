@@ -48,10 +48,18 @@ def column(q, scale, w, sp):
     return matmul(q, scale, w)
 
 
-def project(x, residual, gamma, w, sp):
-    q, _, residual, scale, _ = npu.npu_add_rms_norm_dynamic_quant(
-        x, residual, gamma, output_mask=[True, False])
-    return column(q, scale, w, sp), residual
+def norm_quant(x, residual, weight, separate=False):
+    if residual is None:
+        y, residual = npu.npu_rms_norm(x, weight)[0], x
+    elif separate:
+        # Preserve the original BF16 rounding point before GDN projections.
+        y, _, residual = npu.npu_add_rms_norm(x, residual, weight)
+    else:
+        q, _, residual, scale, _ = npu.npu_add_rms_norm_dynamic_quant(
+            x, residual, weight, output_mask=[True, False])
+        return q, scale, residual
+    q, scale = npu.npu_dynamic_quant(y)
+    return q, scale, residual
 
 
 def reduce(x):
@@ -80,11 +88,12 @@ def greedy(s: State, hidden, draft=False):
     return best[:, 1].gather(0, rank).flatten().int()
 
 
-def delta(x, w: Delta, s: State, b: Batch, i: int):
+def delta(x, w: Delta, s: State, b: Batch, i: int, scales=(None, None)):
     conv, recurrent = s.conv[i], s.ssm[i]
     if not b.prefill and s.width > 1:
-        out = kernels.decode_gdn(x, w, conv, recurrent, b.slots, s.updates[i], b.replay, b.accepted, b.width)
-        return kernels.norm_gate(out, x, w.norm)
+        out = kernels.decode_gdn(x, w, conv, recurrent, b.slots, s.updates[i], b.replay,
+                                 b.accepted, b.width, sw=scales[0], sa=scales[1])
+        return kernels.norm_gate(out, x, w.norm, *scales)
     if b.prefill:
         if len(b.rows) == 1 and not len(x) % 64:
             # The short prefill graph must read the current request's slot.
@@ -127,8 +136,8 @@ def delta(x, w: Delta, s: State, b: Batch, i: int):
     return kernels.norm_gate(out, x, w.norm)
 
 
-def full(x, w, s: State, b: Batch, i: int):
-    q, k, v, gate = kernels.qkv(x, w, b.trig)
+def full(x, w, s: State, b: Batch, i: int, scales=(None, None)):
+    q, k, v, gate = kernels.qkv(x, w, b.trig, *scales)
     kc, vc = s.kv[i]
     npu.npu_scatter_pa_kv_cache(k, v, kc, vc, b.locations, cache_mode="Norm")
     # The one-layer MTP needs K/V for all positions, but only the last query
@@ -153,29 +162,30 @@ def full(x, w, s: State, b: Batch, i: int):
 
 
 def layer(x, residual, w: Layer, s: State, b: Batch, i: int, sp=None):
-    if residual is None:
-        q, scale = npu.npu_dynamic_quant(npu.npu_rms_norm(x, w.before)[0])
-        x, residual = column(q, scale, w.project, sp), x
-    elif isinstance(w.attention, Delta):
-        h, _, residual = npu.npu_add_rms_norm(x, residual, w.before)
-        x = column(*npu.npu_dynamic_quant(h), w.project, sp)
+    gdn = isinstance(w.attention, Delta)
+    q, scale, residual = norm_quant(x, residual, w.before, gdn)
+    # Fold W8 scales into the consumer where cheaper than the native epilogue.
+    direct = not b.prefill and (not gdn or s.width > 1) and len(q) <= (32 if gdn else 128)
+    if direct:
+        x = npu.npu_quant_matmul(q, w.project.w, w.project.scale, output_dtype=torch.int32)
+        scales = w.project.scale, scale
     else:
-        x, residual = project(x, residual, w.before, w.project, sp)
-    if isinstance(w.attention, Delta):
-        x = delta(x, w.attention, s, b, i - i // 4)
+        x = column(q, scale, w.project, sp)
+        scales = None, None
+    if gdn:
+        x = delta(x, w.attention, s, b, i - i // 4, scales)
     else:
-        x = full(x, w.attention, s, b, i // 4)
+        x = full(x, w.attention, s, b, i // 4, scales)
         if i == 64 and b.prefill:
             residual = residual.index_select(0, b.last)
     small = not b.prefill and len(x) <= 128
     x = row(*npu.npu_dynamic_quant(x), w.output, sp, small)
+    q, scale, residual = norm_quant(x, residual, w.after)
     if small:
-        q, _, residual, scale, _ = npu.npu_add_rms_norm_dynamic_quant(
-            x, residual, w.after, output_mask=[True, False])
         acc = npu.npu_quant_matmul(q, w.gate_up.w, w.gate_up.scale, output_dtype=torch.int32)
         ff = kernels.swiglu(acc, w.gate_up.scale, scale)
     else:
-        x, residual = project(x, residual, w.after, w.gate_up, sp)
+        x = column(q, scale, w.gate_up, sp)
         ff = npu.npu_dynamic_quant(npu.npu_swiglu(x)) if b.prefill else kernels.swiglu(x)
     return row(*ff, w.down, sp, small), residual
 
@@ -234,15 +244,7 @@ def schedule_exchange(s, out, residual, weight, last=False, split=False):
             dist.all_gather_into_tensor(tensors[0], h, group=s.prefill_group)
             residual = None
         else:
-            if residual is None:
-                residual = local
-                q, sc = npu.npu_dynamic_quant(npu.npu_rms_norm(local, weight)[0])
-            elif split:
-                h, _, residual = npu.npu_add_rms_norm(local, residual, weight)
-                q, sc = npu.npu_dynamic_quant(h)
-            else:
-                q, _, residual, sc, _ = npu.npu_add_rms_norm_dynamic_quant(
-                    local, residual, weight, output_mask=[True, False])
+            q, sc, residual = norm_quant(local, residual, weight, split)
             dist.all_gather_into_tensor(tensors[0], q, group=s.prefill_group)
             dist.all_gather_into_tensor(tensors[1], sc, group=s.prefill_group)
         return comm.record_event(), tensors, residual, out
@@ -279,7 +281,7 @@ def pipeline(s, batch):
             items[j] = schedule_exchange(s, out, residual, w.after)
         last = i + 1 == len(layers)
         gamma = s.weights.norm if last else layers[i + 1].before
-        split = not last and isinstance(layers[i+1].attention, Delta)
+        split = not last and isinstance(layers[i + 1].attention, Delta)
         for j in range(2):
             quant, residual = wait_exchange(items[j])
             x = matmul(*quant, w.gate_up)

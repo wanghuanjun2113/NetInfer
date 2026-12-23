@@ -9,9 +9,12 @@ ABI = 2
 
 
 @triton.jit
-def _qkv(X, QW, KW, ROT, Q, K, V, G):
+def _qkv(X, QW, KW, ROT, Q, K, V, G, SW, SA):
     t = tl.program_id(0)
     pairs = tl.load(X + t * 3584 + tl.arange(0, 3584)).reshape(7, 512)
+    if SW is not None:
+        scale = tl.load(SW + tl.arange(0, 3584)).reshape(7, 512).to(tl.float32)
+        pairs = (pairs.to(tl.float32) * (scale * tl.load(SA + t))).to(tl.bfloat16)
     x = extract_slice(pairs, (0, 0), (7, 256), (1, 1)).to(tl.float32)
     other = extract_slice(pairs, (0, 256), (7, 256), (1, 1))
     d = tl.arange(0, 256)
@@ -33,11 +36,12 @@ def _qkv(X, QW, KW, ROT, Q, K, V, G):
     tl.store(V + k, extract_slice(other, (6, 0), (1, 256), (1, 1)).reshape(256))
 
 
-def qkv(x, norm, trig):
+def qkv(x, norm, trig, sw=None, sa=None):
     n = x.shape[0]
-    q, k = x.new_empty((n, 6, 256)), x.new_empty((n, 1, 256))
+    q = x.new_empty((n, 6, 256), dtype=torch.bfloat16)
+    k = x.new_empty((n, 1, 256), dtype=torch.bfloat16)
     v, gate = torch.empty_like(k), torch.empty_like(q)
-    _qkv[(n,)](x, norm.q, norm.k, trig, q, k, v, gate)
+    _qkv[(n,)](x, norm.q, norm.k, trig, q, k, v, gate, sw, sa)
     return q, k, v, gate
 
 
@@ -63,21 +67,24 @@ def gates(x, w):
 
 
 @triton.jit(do_not_specialize=["rows"])
-def _norm_gate(X, PROJ, W, OUT, rows, BLOCK: tl.constexpr):
+def _norm_gate(X, PROJ, W, OUT, rows, SW, SA, BLOCK: tl.constexpr):
     row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)[:, None]
     d = tl.arange(0, 128)[None, :]
     x = tl.load(X + row * 128 + d, row < rows, 0.).to(tl.float32)
     z = tl.load(PROJ + row // 12 * 4128 + 2560 + row % 12 * 128 + d, row < rows, 0.).to(tl.float32)
+    if SW is not None:
+        gain = tl.load(SW + 2560 + row % 12 * 128 + d).to(tl.float32) * tl.load(SA + row // 12, row < rows, 0.)
+        z = (z * gain).to(tl.bfloat16).to(tl.float32)
     w = tl.load(W + d).to(tl.float32)
     inv = tl.rsqrt(tl.sum(x * x, axis=1) / 128. + 1.e-6)
     tl.store(OUT + row * 128 + d, x * inv[:, None] * w * (z * tl.sigmoid(z)), row < rows)
 
 
-def norm_gate(x, projection, weight):
+def norm_gate(x, projection, weight, sw=None, sa=None):
     rows = projection.shape[0] * 12
     out = x.new_empty((projection.shape[0], 1536))
     block = 32 if rows >= 1024 else 4
-    _norm_gate[(triton.cdiv(rows, block),)](x, projection, weight, out, rows, block)
+    _norm_gate[(triton.cdiv(rows, block),)](x, projection, weight, out, rows, sw, sa, block)
     return out
 
 
@@ -110,7 +117,7 @@ def swiglu(x, weight=None, activation=None):
 
 
 @triton.jit
-def _conv_gates(X, CONV, WEIGHTS, LOG_A, DT, SLOTS, ACCEPTED, QKV, GATES,
+def _conv_gates(X, CONV, WEIGHTS, LOG_A, DT, SLOTS, ACCEPTED, QKV, GATES, SW, SA,
                 W: tl.constexpr, HISTORY: tl.constexpr):
     h = tl.program_id(0)
     row = tl.program_id(1)
@@ -120,9 +127,17 @@ def _conv_gates(X, CONV, WEIGHTS, LOG_A, DT, SLOTS, ACCEPTED, QKV, GATES,
         base = X + row * W * 4128 + 4096 + t[:, None] * 4128 + j[None, :]
         keep = (t[:, None] < W) & (j[None, :] < 12)
         bias = tl.load(DT + j, j < 12, 0.)
-        z = tl.load(base + 12, keep, 0.).to(tl.float32) + bias[None, :]
+        z = tl.load(base + 12, keep, 0.)
+        b = tl.load(base, keep, 0.)
+        if SW is not None:
+            scale = tl.load(SA + row * W + t)[:, None]
+            wb = tl.load(SW + 4096 + j).to(tl.float32)
+            wa = tl.load(SW + 4108 + j).to(tl.float32)
+            z = (z.to(tl.float32) * (scale * wa[None, :])).to(tl.bfloat16)
+            b = (b.to(tl.float32) * (scale * wb[None, :])).to(tl.bfloat16)
+        z = z.to(tl.float32) + bias[None, :]
         a = -tl.exp(tl.load(LOG_A + j, j < 12, 0.))
-        beta = tl.sigmoid(tl.load(base, keep, 0.).to(tl.float32))
+        beta = tl.sigmoid(b.to(tl.float32))
         decay = tl.exp(a[None, :] * tl.where(z > 20., z, tl.log(1. + tl.exp(z))))
         off = (row * 2 * W + t[:, None]) * 16 + j[None, :]
         tl.store(GATES + off, decay)
@@ -134,6 +149,10 @@ def _conv_gates(X, CONV, WEIGHTS, LOG_A, DT, SLOTS, ACCEPTED, QKV, GATES,
         line = CONV + slot * HISTORY * 2560 + h * 128
         old = tl.load(line + (skip + tl.arange(0, 3)[:, None]) * 2560 + d[None, :])
         new = tl.load(X + (row * W + t[:, None]) * 4128 + h * 128 + d[None, :])
+        if SW is not None:
+            scale = tl.load(SA + row * W + t)[:, None]
+            ww = tl.load(SW + h * 128 + d).to(tl.float32)
+            new = (new.to(tl.float32) * (ww[None, :] * scale)).to(tl.bfloat16)
         buf = tl.zeros((W + 3, 128), dtype=tl.bfloat16)
         buf = insert_slice(buf, old, (0, 0), (3, 128), (1, 1))
         buf = insert_slice(buf, new, (3, 0), (W, 128), (1, 1))
@@ -151,11 +170,11 @@ def _conv_gates(X, CONV, WEIGHTS, LOG_A, DT, SLOTS, ACCEPTED, QKV, GATES,
         tl.store(QKV + ((row * 20 + h) * W + t[:, None]) * 128 + d[None, :], out)
 
 
-def prepare_gdn(x, w, conv, slots, accepted, width):
+def prepare_gdn(x, w, conv, slots, accepted, width, sw=None, sa=None):
     n = len(slots)
     qkv = x.new_empty((n, 20, width, 128), dtype=torch.float32)
     gates = x.new_empty((n, 2, width, 16), dtype=torch.float32)
-    _conv_gates[(21, n)](x, conv, w.conv, w.log_a, w.bias, slots, accepted, qkv, gates, width, conv.shape[1])
+    _conv_gates[(21, n)](x, conv, w.conv, w.log_a, w.bias, slots, accepted, qkv, gates, sw, sa, width, conv.shape[1])
     return qkv, gates
 
 
@@ -196,9 +215,9 @@ def _replay_verify(QKV, G, S, SLOT, LOG, PAST, Y, W: tl.constexpr, CAP: tl.const
             tl.store(record + 256, decay)
 
 
-def decode_gdn(x, w, conv, state, slots, log, past, accepted, width, block=64):
-    qkv, gates = prepare_gdn(x, w, conv, slots, accepted, width)
-    y = x.new_empty((len(slots) * width, 12, 128))
+def decode_gdn(x, w, conv, state, slots, log, past, accepted, width, block=64, sw=None, sa=None):
+    qkv, gates = prepare_gdn(x, w, conv, slots, accepted, width, sw, sa)
+    y = x.new_empty((len(slots) * width, 12, 128), dtype=torch.bfloat16)
     _replay_verify[(128 // block, 12, len(slots))](qkv, gates, state, slots, log, past, y, width, log.shape[-2], block)
     return y
 
