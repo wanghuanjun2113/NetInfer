@@ -8,13 +8,13 @@ from .state import Batch, State, decode_input
 
 
 class DecodeGraph:
-    def __init__(self, state: State, forward, size, pool, stream, update_stream):
+    def __init__(self, state: State, forward, size, pool, stream, update_stream, width=0):
         self.size = size
-        self.width = state.width
+        self.width = width or state.width
         self.tasks = []
         self.workspaces = {}
         self.update_stream = update_stream
-        sample = Step(False, tuple(Row(j + 1, 0, [42]) for j in range(size)))
+        sample = Step(False, tuple(Row(j + 1, 0, [42]) for j in range(size)), self.width)
         self.inputs = decode_input(sample, size).npu()
         self.graph = torch.npu.NPUGraph()
         self.signature = self.identity(state, forward)
@@ -64,7 +64,7 @@ class DecodeGraph:
 
 
 class Runner:
-    def __init__(self, state, forward, graphs):
+    def __init__(self, state, forward, graphs, adaptive=False):
         self.state, self.forward = state, forward
         self.graphs = {}
         if graphs:
@@ -72,8 +72,9 @@ class Runner:
             stream, update = torch.npu.Stream(), torch.npu.Stream()
             pool = torch.npu.graph_pool_handle()
             torch.npu.synchronize()
-            for size in (16, 8, 4, 2, 1):
-                self.graphs[size] = DecodeGraph(state, forward, size, pool, stream, update)
+            for width in ((state.width, 4) if adaptive else (state.width,)):
+                for size in (16, 8, 4, 2, 1):
+                    self.graphs[width, size] = DecodeGraph(state, forward, size, pool, stream, update, width)
             torch.npu.synchronize()
 
     def __call__(self, step):
@@ -83,6 +84,6 @@ class Runner:
             return self.forward(s, Batch(s, step))
         if self.graphs:
             size = 1 << (len(step.rows) - 1).bit_length()
-            return self.graphs[size].replay(s, self.forward, step)
+            return self.graphs[step.width or s.width, size].replay(s, self.forward, step)
         inputs = decode_input(step, len(step.rows)).npu()
         return self.forward(s, Batch(s, step, inputs))

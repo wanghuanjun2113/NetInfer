@@ -6,6 +6,24 @@ from netinfer.scheduler import Request, Scheduler
 
 
 class TestScheduler(unittest.TestCase):
+    def test_draft_depth_uses_history_and_resets_on_slot_reuse(self):
+        s = Scheduler(8, 2048, 6, adaptive=True)
+        s.submit(Request(9, [4], 128))
+        list(s.commit(s.schedule(), [[5]]))
+        self.assertEqual(s.schedule().width, 4)
+        list(s.commit(s.schedule(), [[1, 2, 3, 4]]))
+        self.assertEqual(s.schedule().width, 7)
+        list(s.commit(s.schedule(), [[1] * 6]))
+        self.assertEqual(s.schedule().width, 7)
+        for _ in range(5):
+            list(s.commit(s.schedule(), [[0]]))
+        self.assertEqual(s.schedule().width, 4)
+        s.cancel(9)
+        s.submit(Request(10, [1], 9))
+        list(s.commit(s.schedule(), [[1]]))
+        self.assertEqual(s.active[1].third_hit, 0.5)
+        self.assertEqual(s.schedule().width, 4)
+
     def test_inputs(self):
         for ids, limit in [([], 1), ([0] * 65537, 1), ([1], 0), ([1], 4097), ([VOCAB], 4),
                            ([-1], 2), ([True], 2), ([1], 1.5)]:

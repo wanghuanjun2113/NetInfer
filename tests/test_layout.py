@@ -85,3 +85,13 @@ class TestLayout(unittest.TestCase):
             for i in range(width):
                 self.assertEqual(result[i, :i + 1].tolist(), target[i, :i + 1].tolist())
                 self.assertEqual(result[i, i + 1:].tolist(), [-1] * (width - i - 1))
+
+    def test_shorter_graph_keeps_state_stride(self):
+        self.s.width = 7
+        self.s.offset = torch.arange(7, dtype=torch.int32)
+        step = Step(False, (Row(1, 127, [1], accepted=4), Row(3, 255, [2])), 4)
+        b = Batch(self.s, step, decode_input(step, 2))
+        self.assertEqual(b.state_ids.tolist(), [7, 8, 9, 10, 21, 22, 23, 24])
+        self.assertEqual(b.pos.tolist(), [127, 128, 129, 130, 255, 256, 257, 258])
+        self.assertEqual(b.kv_lengths, [131, 259])
+        self.assertEqual(b.cu, (0, 4, 8))

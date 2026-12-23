@@ -133,3 +133,46 @@ class TestDevice(unittest.TestCase):
             print("verify width", width, "cosines", scores, flush=True)
             self.assertGreater(min(scores), .98)
             del s
+
+    def test_cold_slot_reuse_in_mixed_prefill(self):
+        s = self.s
+        w = Delta(torch.randn(4, 2560).bfloat16().npu(), torch.full((12,), -2.).npu(),
+                  torch.zeros(12).npu(), torch.ones(128).bfloat16().npu())
+        x = torch.randn(192, 4128).bfloat16().npu()
+
+        def run(segments, values):
+            step = Step(True, segments)
+            s.admit(step)
+            return delta(values, w, s, Batch(s, step), 0).cpu()
+
+        expected = run((Row(1, 0, [0] * 128, (1,)),), x[:128])
+        run((Row(2, 0, [0] * 64, (2,)),), x[128:])
+        s.ssm[0, s.width].fill_(float("nan"))
+        actual = run((Row(2, 64, [0] * 64), Row(1, 0, [0] * 128, (1,))),
+                     torch.cat([x[128:], x[:128]]))
+        torch.testing.assert_close(actual[64:], expected, atol=.001, rtol=.01)
+        self.assertEqual(s.zero_state.count_nonzero().item(), 0)
+
+    def test_changing_verify_width(self):
+        w = Delta(torch.randn(4, 2560).bfloat16().npu(), torch.full((12,), -2.).npu(),
+                  torch.zeros(12).npu(), torch.ones(128).bfloat16().npu())
+        s = State(0, None, pages=32, drafts=6)
+        x = torch.randn(192, 4128).bfloat16().npu()
+
+        def prefill(slot, n):
+            step = Step(True, (Row(slot, 0, [0] * n, (2 * slot, 2 * slot + 1)),))
+            s.admit(step)
+            return delta(x[:n], w, s, Batch(s, step), 0)
+
+        ref = prefill(1, len(x)).cpu().float()
+        start, accepted = 118, 1
+        prefill(2, start)
+        for width, count in [(4, 2), (7, 7), (7, 4), (4, 3), (7, 1), (4, 4), (7, 5)]:
+            step = Step(False, (Row(2, start, [0], accepted=accepted),), width)
+            values = x[start:start + width].clone()
+            values[count:].mul_(-10.)
+            y = delta(values, w, s, Batch(s, step, decode_input(step, 1).npu()), 0)
+            cos = torch.cosine_similarity(y[:count].cpu().float(), ref[start:start + count])
+            self.assertGreater(cos.min().item(), .98)
+            start += count
+            accepted = count

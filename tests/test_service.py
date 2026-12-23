@@ -84,6 +84,7 @@ class TestEndpoints(unittest.IsolatedAsyncioTestCase):
         # Verify two full draft groups. Clip the last group at the output budget.
         self.service.scheduler.drafts = 3
         self.service.accepted = [0, 0, 0]
+        self.service.proposed = [0, 0, 0]
         groups = iter([[[1]], [[2, 3, 2]], [[3, 1, 2, 1]]])
         self.service.pool.step = lambda step: next(groups)
         response = await self.client.post("/v1/completions", json={"prompt": [1], "max_tokens": 5})

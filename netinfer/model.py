@@ -89,8 +89,12 @@ def delta(x, w: Delta, s: State, b: Batch, i: int):
                                   has_initial_state=b.initial, activation="silu", head_num=20)
         q, k, v = (part.unsqueeze(0) for part in packed.split((4, 4, 12), dim=0))
         decay, beta = kernels.gates(x, w)
+        # The FLA prefill kernel returns a new final state. Fresh rows never read a previous occupant.
+        initial = s.zero_state[:len(b.rows)] if b.cold else recurrent.index_select(0, b.state_ids)
+        if b.mixed:
+            initial.masked_fill_(~b.initial[:, None, None, None], 0.)
         out, final, *_ = chunk_gated_delta_rule_fwd(
-            q, k, v, decay, beta, initial_state=recurrent.index_select(0, b.state_ids),
+            q, k, v, decay, beta, initial_state=initial,
             output_final_state=True, chunk_size=64, cu_seqlens=b.cu, chunk_indices=b.chunks,
             scale=128 ** -0.5, layout="BNSD", use_qk_l2norm_in_kernel=True,
             disable_recompute=False, state_v_first=True)
@@ -167,10 +171,10 @@ def propose(s: State, b: Batch, hidden, target, last):
 def forward(s: State, b: Batch):
     # Defer extra proposals until the accepted context length is known to the next step.
     # This lets one graph cover every per-request rejection pattern without a host sync.
-    if not b.prefill and s.width > 2:
+    if not b.prefill and b.width > 2:
         ids = list(b.ids.view(-1, 2).unbind(1))
         h = s.hidden.index_select(0, b.slots)
-        for offset in range(s.width - 2):
+        for offset in range(b.width - 2):
             h = mtp(s, b.draft_step(offset), ids[-1].contiguous(), h)
             ids.append(greedy(s, h, draft=True))
         b.ids = torch.stack(ids, dim=1).flatten()
@@ -190,6 +194,6 @@ def forward(s: State, b: Batch):
         propose(s, b, hidden, target, b.last)
         return target[:, None]
     # A rejected proposal can never become output. Its KV is overwritten on the next step.
-    tokens, last = verify(b.ids.view(-1, s.width), target)
+    tokens, last = verify(b.ids.view(-1, b.width), target)
     propose(s, b, hidden, target, last)
     return tokens

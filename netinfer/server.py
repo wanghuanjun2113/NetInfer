@@ -18,13 +18,14 @@ class Service:
     def __init__(self, pool, tokenizer):
         self.pool, self.tokenizer = pool, tokenizer
         cfg = pool.config
-        self.scheduler = Scheduler(cfg.pages, cfg.chunk, cfg.drafts)
+        self.scheduler = Scheduler(cfg.pages, cfg.chunk, cfg.drafts, cfg.adaptive)
         self.queues = {}
         self.pending = asyncio.Queue()
         self.cancelled = set()
         self.sequence = itertools.count()
         self.steps = self.delivered = 0
         self.accepted = [0] * cfg.drafts
+        self.proposed = [0] * cfg.drafts
 
     async def drive(self):
         scheduler = self.scheduler
@@ -56,6 +57,8 @@ class Service:
             outputs = await asyncio.to_thread(self.pool.step, step)
             if not step.prefill:
                 self.steps += len(step.rows)
+                for pos in range(step.width - 1):
+                    self.proposed[pos] += len(step.rows)
                 for ids in outputs:
                     for pos in range(len(ids) - 1):
                         self.accepted[pos] += 1
@@ -78,10 +81,12 @@ class Service:
         ]
         if s.drafts:
             rows.extend([f"vllm:spec_decode_num_drafts_total {self.steps}",
-                         f"vllm:spec_decode_num_draft_tokens_total {self.steps * s.drafts}",
+                         f"vllm:spec_decode_num_draft_tokens_total {sum(self.proposed)}",
                          f"vllm:spec_decode_num_accepted_tokens_total {sum(self.accepted)}"])
             rows.extend(f'vllm:spec_decode_num_accepted_tokens_per_pos_total{{position="{i}"}} {count}'
                         for i, count in enumerate(self.accepted))
+            rows.extend(f'netinfer:spec_decode_num_proposed_tokens_per_pos_total{{position="{i}"}} {count}'
+                        for i, count in enumerate(self.proposed))
         return web.Response(text="\n".join(rows) + "\n")
 
     def parse(self, body, chat):

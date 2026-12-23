@@ -18,6 +18,7 @@ class Request:
     slot: int = 0
     pages: tuple[int, ...] = ()
     accepted: int = 1
+    third_hit: float = 0.5
 
     def __post_init__(self):
         if not 1 <= len(self.prompt) <= CONTEXT:
@@ -42,12 +43,14 @@ class Row:
 class Step:
     prefill: bool
     rows: tuple[Row, ...]
+    width: int = 0   # Seed + proposals. Zero selects the fixed capacity for probes.
 
 
 class Scheduler:
-    def __init__(self, pages: int, chunk: int, drafts: int):
+    def __init__(self, pages: int, chunk: int, drafts: int, adaptive=False):
         self.chunk = chunk
         self.drafts = drafts
+        self.adaptive = adaptive
         self.capacity = pages
         self.free = list(range(pages - 1, -1, -1))
         self.slots = list(range(SLOTS, 0, -1))  # Slot zero is reserved by the conv operator.
@@ -91,8 +94,14 @@ class Scheduler:
         decode = [r for r in self.active.values() if r.generated]
         if decode and (self.decode_due or not prefill):
             self.decode_due = False
+            width = self.drafts + 1
+            # The recurrent operator reads the previously accepted state from the
+            # current index vector. Never shorten that vector past the accepted row.
+            if (self.adaptive and all(r.accepted <= 4 for r in decode)
+                    and sum(r.third_hit for r in decode) <= 0.5 * len(decode)):
+                width = 4
             return Step(False, tuple(Row(r.slot, r.done, [r.generated[-1]], accepted=r.accepted)
-                                     for r in decode))
+                                     for r in decode), width)
         if not prefill:
             return None
         left, rows = self.chunk, []
@@ -117,7 +126,9 @@ class Scheduler:
             else:
                 r.accepted = len(tokens)
                 r.done += r.accepted
-            if not 1 <= len(tokens) <= (1 if step.prefill else self.drafts + 1):
+                if self.adaptive:
+                    r.third_hit += (float(r.accepted >= 4) - r.third_hit) / 8
+            if not 1 <= len(tokens) <= (1 if step.prefill else step.width):
                 raise RuntimeError("invalid number of verified tokens")
             tokens = tokens[:r.limit - len(r.generated)]
             reason = None

@@ -22,6 +22,7 @@ class State:
         self.kv = [torch.empty((2, pages + n, PAGE, 1, 256), dtype=torch.bfloat16, device="npu")
                    for _ in range(16 + bool(drafts))]
         self.ssm = torch.zeros((48, n * self.width, 12, 128, 128), dtype=torch.float32, device="npu")
+        self.zero_state = torch.zeros((SLOTS, 12, 128, 128), dtype=torch.float32, device="npu")
         self.conv = torch.zeros((48, n, 3 + drafts, 2560), dtype=torch.bfloat16, device="npu")
         self.mask = torch.ones(2048, 2048, dtype=torch.bool).triu_(1).npu()
         freqs = 1 / (10_000_000 ** (torch.arange(0, 64, 2).float() / 64))
@@ -35,9 +36,6 @@ class State:
             return
         for row in fresh:
             self.table[row.slot, :len(row.pages)].copy_(torch.tensor(row.pages, dtype=torch.int32), non_blocking=True)
-        reset = torch.tensor([r.slot * self.width for r in fresh], device="npu", dtype=torch.long)
-        self.ssm.index_fill_(1, reset, 0)
-        # Conv reads has_initial_state=False on the first chunk of each slot.
 
 
 def decode_input(step: Step, size: int) -> torch.Tensor:
@@ -53,9 +51,10 @@ class Batch:
         device = state.table.device
         self.prefill = step.prefill
         self.capture = capture
-        self.width = state.width
-        self.kv_lengths = [row.start + (len(row.ids) if step.prefill else state.width) for row in step.rows]
+        self.width = step.width or state.width
+        self.kv_lengths = [row.start + (len(row.ids) if step.prefill else self.width) for row in step.rows]
         if step.prefill:
+            self.rows = step.rows
             def tensor(seq, dtype=torch.int32):
                 return torch.tensor(list(seq), dtype=dtype, device=device)
 
@@ -73,6 +72,7 @@ class Batch:
             self.starts = tensor(self.cu)
             index = tensor(i for i, n in enumerate(self.lengths) for _ in range(n))
             self.cold = all(r.start == 0 for r in step.rows)
+            self.mixed = not self.cold and any(r.start == 0 for r in step.rows)
         else:
             self.slots, pos, seed, accepted = inputs.unbind()
             self.ids = seed
@@ -81,14 +81,15 @@ class Batch:
                 self.ids = torch.cat((seed[:, None], drafts), dim=1).view(-1)
             n = self.slots.shape[0]
             self.accepted = accepted if state.width > 1 else None
-            self.pos = (pos[:, None] + state.offset).view(-1)
-            self.state_ids = (self.slots[:, None] * state.width + state.offset).view(-1)
-            self.cu = tuple(range(0, (n + 1) * state.width, state.width))
-            self.starts = torch.arange(n + 1, device=device, dtype=torch.int32) * state.width
+            offset = state.offset[:self.width]
+            self.pos = (pos[:, None] + offset).view(-1)
+            self.state_ids = (self.slots[:, None] * state.width + offset).view(-1)
+            self.cu = tuple(range(0, (n + 1) * self.width, self.width))
+            self.starts = torch.arange(n + 1, device=device, dtype=torch.int32) * self.width
             self.counts = torch.cat((self.starts[:1], self.starts[1:] - self.starts[:-1]))
-            self.kv_lengths.extend([state.width] * (n - len(step.rows)))
+            self.kv_lengths.extend([self.width] * (n - len(step.rows)))
             self.cold = False
-            index = torch.arange(n, device=device, dtype=torch.int32)[:, None].expand(-1, state.width).flatten()
+            index = torch.arange(n, device=device, dtype=torch.int32)[:, None].expand(-1, self.width).flatten()
 
         self.table = state.table.index_select(0, self.slots)
         flat = index * TABLE_WIDTH + self.pos // PAGE

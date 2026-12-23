@@ -26,6 +26,7 @@ class Config:
     chunk: int = 8192
     drafts: int = 1
     graphs: bool = True
+    adaptive: bool = False
 
 
 def sources():
@@ -116,7 +117,7 @@ def worker(rank, port, config, channel):
                         active.graphs.clear()
                         gc.collect()
                         torch.npu.empty_cache()
-                    staged = Runner(state, staged, config.graphs)
+                    staged = Runner(state, staged, config.graphs, config.adaptive)
                     reply = probe(staged)
                 elif command == "commit":
                     active, staged, reply = staged, None, None
@@ -127,7 +128,7 @@ def worker(rank, port, config, channel):
                         torch.npu.synchronize()
                         gc.collect()
                         torch.npu.empty_cache()
-                        active = Runner(state, active.forward, True)
+                        active = Runner(state, active.forward, True, config.adaptive)
                 else:
                     raise RuntimeError(command)
                 channel.send(("ok", reply))
