@@ -34,12 +34,8 @@ def scatter_sum(x, group=None):
     return local
 
 
-def row(q, scale, w, comm):
-    if comm is not None:
-        return npu.npu_mm_reduce_scatter_base(
-            q, w.w, comm, TP, x1_scale=scale, x2_scale=w.scale.float(),
-            output_dtype=torch.bfloat16, comm_mode="aiv")
-    return reduce(matmul(q, scale, w))
+def row(q, scale, w, sp):
+    return (scatter_sum if sp else reduce)(matmul(q, scale, w))
 
 
 def column(q, scale, w, sp):
@@ -277,9 +273,7 @@ def forward(s: State, b: Batch):
     if b.prefill and b.ids.numel() >= 4096 and b.ids.numel() % 256 == 0:
         hidden = pipeline(s, b)
     else:
-        sp = None
-        if b.prefill and b.ids.numel() >= 2048 and b.ids.numel() % TP == 0:
-            sp = dist.group.WORLD._get_backend(torch.device("npu")).get_hccl_comm_name(s.rank)
+        sp = b.prefill and b.ids.numel() >= 2048 and b.ids.numel() % TP == 0
         x, residual = embed(s, b.ids, sp), None
         for i, w in enumerate(s.weights.layers):
             x, residual = layer(x, residual, w, s, b, i, sp)
