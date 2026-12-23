@@ -11,7 +11,7 @@ import torch
 import torch_npu as npu
 
 from netinfer.graph import DecodeGraph, PromptGraph
-from netinfer.kernels import norm_gate, prepare_gdn, qkv, rescale, swiglu
+from netinfer.kernels import apply_gate, norm_gate, prepare_gdn, qkv, rescale, swiglu
 from netinfer.model import delta, full, half_batches, linear
 from netinfer.scheduler import Row, Step
 from netinfer.state import Batch, State, decode_input
@@ -130,6 +130,21 @@ class TestDevice(unittest.TestCase):
             eager = run(s, Batch(s, step, decode_input(step).npu())).cpu()
             torch.testing.assert_close(out, eager, atol=.001, rtol=.01)
             self.assertTrue(out.isfinite().all())
+
+    def test_direct_kv_and_gate(self):
+        x = torch.randn(43, 3584).bfloat16().npu()
+        w = Full(torch.ones(256).bfloat16().npu(), torch.ones(256).bfloat16().npu())
+        trig = torch.randn(43, 64).bfloat16().npu()
+        addresses = torch.randperm(128*3)[:len(x)].npu()
+        target = torch.randn(2, 3, 128, 1, 256).bfloat16().npu()
+        expected = target.clone()
+        q, k, v, g = qkv(x, w, trig)
+        npu.npu_scatter_pa_kv_cache(k, v, expected[0], expected[1], addresses, cache_mode="Norm")
+        actual, _, _, gate = qkv(x, w, trig, locations=addresses, cache=target)
+        self.assertTrue(torch.equal(expected.cpu(), target.cpu()))
+        self.assertTrue(torch.equal(q.cpu(), actual.cpu()))
+        self.assertTrue(torch.equal(g.cpu(), gate.cpu()))
+        self.assertTrue(torch.equal((q * g.sigmoid()).flatten(1).cpu(), apply_gate(actual, gate).cpu()))
 
     def test_gdn(self):
         s = self.s
@@ -269,3 +284,23 @@ class TestDevice(unittest.TestCase):
             self.assertTrue(torch.equal(fields.cpu(), observed.cpu()))
             torch.testing.assert_close(expected.cpu(), y.cpu())
             torch.testing.assert_close(end, s.ssm[0, slot].cpu())
+
+        graph = PromptGraph(s, run, torch.npu.Stream(), torch.npu.graph_pool_handle(), 2048, 2048)
+        for slot in (3, 2):
+            ids = torch.randint(0, 64, (2048,)).tolist()
+            step = Step(True, (Row(slot, 2048, ids, tuple(torch.randperm(32).tolist())),))
+            s.admit(step)
+            b = Batch(s, step)
+            state, conv = s.ssm[0, slot], s.conv[0, slot]
+            start, history = torch.randn_like(state), torch.randn_like(conv)
+            state.copy_(start)
+            conv.copy_(history)
+            expected, fields = run(s, b)
+            end, tail = state.cpu(), conv.cpu()
+            state.copy_(start)
+            conv.copy_(history)
+            y, observed = graph.replay(b)
+            self.assertTrue(torch.equal(fields.cpu(), observed.cpu()))
+            torch.testing.assert_close(expected.cpu(), y.cpu())
+            torch.testing.assert_close(end, state.cpu())
+            torch.testing.assert_close(tail, conv.cpu())

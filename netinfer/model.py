@@ -137,9 +137,12 @@ def delta(x, w: Delta, s: State, b: Batch, i: int, scales=(None, None)):
 
 
 def full(x, w, s: State, b: Batch, i: int, scales=(None, None)):
-    q, k, v, gate = kernels.qkv(x, w, b.trig, *scales)
     kc, vc = s.kv[i]
-    npu.npu_scatter_pa_kv_cache(k, v, kc, vc, b.locations, cache_mode="Norm")
+    if b.cold and i != 16:
+        q, k, v, gate = kernels.qkv(x, w, b.trig, *scales)
+        npu.npu_scatter_pa_kv_cache(k, v, kc, vc, b.locations, cache_mode="Norm")
+    else:
+        q, k, v, gate = kernels.qkv(x, w, b.trig, *scales, b.locations, (kc, vc))
     # The one-layer MTP needs K/V for all positions, but only the last query
     # of each prefill row is consumed. Keep absolute RoPE and full history.
     last_only = i == 16 and b.prefill
@@ -158,7 +161,7 @@ def full(x, w, s: State, b: Batch, i: int, scales=(None, None)):
         out = b.capture.attention(args)
     else:
         out = npu.npu_fused_infer_attention_score(**args)[0]
-    return (out * gate.sigmoid()).view(-1, 1536)
+    return kernels.apply_gate(out, gate)
 
 
 def layer(x, residual, w: Layer, s: State, b: Batch, i: int, sp=None):
@@ -190,11 +193,20 @@ def layer(x, residual, w: Layer, s: State, b: Batch, i: int, sp=None):
     return row(*ff, w.down, sp, small), residual
 
 
-def mtp(s, b, ids, hidden):
+def draft_projection(s, ids, hidden):
     w = s.weights.draft
     x = npu.npu_rms_norm(embed(s, ids), w.embedding_norm)[0]
     h = npu.npu_rms_norm(hidden, w.hidden_norm)[0]
-    x = gather(linear(torch.cat((x, h), dim=-1), w.fc)).transpose(0, 1).reshape(-1, 5120)
+    return linear(torch.cat((x, h), dim=-1), w.fc)
+
+
+def mtp(s, b, ids, hidden):
+    w = s.weights.draft
+    if len(ids) > 4096:
+        local = torch.cat([draft_projection(s, i, h) for i, h in zip(ids.split(4096), hidden.split(4096))])
+    else:
+        local = draft_projection(s, ids, hidden)
+    x = gather(local).transpose(0, 1).reshape(-1, 5120)
     x, residual = layer(x, None, w.layer, s, b, 64)
     return npu.npu_add_rms_norm(x, residual, w.norm)[0]
 
@@ -267,26 +279,33 @@ def pipeline(s, batch):
         embedding = F.embedding(ids.clamp(0, SHARD - 1), s.weights.embedding)
         embedding.masked_fill_(((ids < 0) | (ids >= SHARD))[:, None], 0)
         items.append(schedule_exchange(s, embedding, None, layers[0].before))
+        del embedding
 
     for i, w in enumerate(layers):
         # Main stream preserves GDN state and KV order even for a cut inside a request.
         for j, b in enumerate(halves):
             quant, residual = wait_exchange(items[j])
+            items[j] = None
             x = matmul(*quant, w.project)
+            del quant
             if isinstance(w.attention, Delta):
                 x = delta(x, w.attention, s, b, i - i // 4)
             else:
                 x = full(x, w.attention, s, b, i // 4)
             out = linear(x, w.output)
             items[j] = schedule_exchange(s, out, residual, w.after)
+            del out, x
         last = i + 1 == len(layers)
         gamma = s.weights.norm if last else layers[i + 1].before
         split = not last and isinstance(layers[i + 1].attention, Delta)
         for j in range(2):
             quant, residual = wait_exchange(items[j])
+            items[j] = None
             x = matmul(*quant, w.gate_up)
+            del quant
             out = linear(npu.npu_swiglu(x), w.down)
             items[j] = schedule_exchange(s, out, residual, gamma, last, split)
+            del out, x
     return torch.cat([wait_exchange(item)[0][0] for item in items])
 
 

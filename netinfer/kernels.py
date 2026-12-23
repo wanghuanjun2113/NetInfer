@@ -9,7 +9,7 @@ ABI = 2
 
 
 @triton.jit
-def _qkv(X, QW, KW, ROT, Q, K, V, G, SW, SA):
+def _qkv(X, QW, KW, ROT, Q, K, V, G, SW, SA, LOC):
     t = tl.program_id(0)
     pairs = tl.load(X + t * 3584 + tl.arange(0, 3584)).reshape(7, 512)
     if SW is not None:
@@ -29,20 +29,39 @@ def _qkv(X, QW, KW, ROT, Q, K, V, G, SW, SA):
     y = insert_slice(y, u * cos - v * sin, (0, 0), (7, 32), (1, 1))
     y = insert_slice(y, u * sin + v * cos, (0, 32), (7, 32), (1, 1))
     q = t * 1536 + tl.arange(0, 1536)
-    k = t * 256 + d
+    position = t if LOC is None else tl.load(LOC + t).to(tl.int32)
+    k = position * 256 + d
     tl.store(Q + q, extract_slice(y, (0, 0), (6, 256), (1, 1)).reshape(1536))
     tl.store(G + q, extract_slice(other, (0, 0), (6, 256), (1, 1)).reshape(1536))
     tl.store(K + k, extract_slice(y, (6, 0), (1, 256), (1, 1)).reshape(256))
     tl.store(V + k, extract_slice(other, (6, 0), (1, 256), (1, 1)).reshape(256))
 
 
-def qkv(x, norm, trig, sw=None, sa=None):
+def qkv(x, norm, trig, sw=None, sa=None, locations=None, cache=None):
     n = x.shape[0]
     q = x.new_empty((n, 6, 256), dtype=torch.bfloat16)
-    k = x.new_empty((n, 1, 256), dtype=torch.bfloat16)
-    v, gate = torch.empty_like(k), torch.empty_like(q)
-    _qkv[(n,)](x, norm.q, norm.k, trig, q, k, v, gate, sw, sa)
+    if locations is None:
+        k = x.new_empty((n, 1, 256), dtype=torch.bfloat16)
+        v = torch.empty_like(k)
+    else:
+        k, v = cache
+    gate = torch.empty_like(q)
+    _qkv[(n,)](x, norm.q, norm.k, trig, q, k, v, gate, sw, sa, locations)
     return q, k, v, gate
+
+
+@triton.jit
+def _apply_gate(X, G, OUT):
+    j = tl.program_id(0) * 1536 + tl.arange(0, 1536)
+    x = tl.load(X + j).to(tl.float32)
+    gate = tl.sigmoid(tl.load(G + j).to(tl.float32)).to(tl.bfloat16)
+    tl.store(OUT + j, x * gate.to(tl.float32))
+
+
+def apply_gate(x, gate):
+    out = x.new_empty((len(x), 1536))
+    _apply_gate[(len(x),)](x, gate, out)
+    return out
 
 
 @triton.jit(do_not_specialize=["n"])
