@@ -24,8 +24,8 @@ class State:
         self.kv = [torch.empty((2, pages + n, PAGE, 1, 256), dtype=torch.bfloat16, device="npu")
                    for _ in range(16 + bool(drafts))]
         self.ssm = torch.zeros((48, n, 12, 128, 128), dtype=torch.float32, device="npu")
-        # Double-buffer each rank-one update (128 correction, 128 key, 1 decay, 7 pad).
-        self.updates = torch.empty((48, 2 * n, 12, self.width, 264), dtype=torch.float32, device="npu")
+        # Double-buffer only tentative updates (128 correction, 128 key, 1 decay, 7 pad).
+        self.updates = torch.empty((48, 2 * n, 12, drafts, 264), dtype=torch.float32, device="npu")
         self.side = torch.zeros(n, dtype=torch.int32, device="npu")
         self.zero_state = torch.zeros((SLOTS, 12, 128, 128), dtype=torch.float32, device="npu")
         self.conv = torch.zeros((48, n, 3 + drafts, 2560), dtype=torch.bfloat16, device="npu")

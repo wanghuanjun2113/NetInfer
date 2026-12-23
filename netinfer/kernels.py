@@ -5,7 +5,7 @@ import triton
 import triton.language as tl
 from triton.language.extra.cann.extension import extract_slice, insert_slice
 
-ABI = 2
+ABI = 3
 
 
 @triton.jit
@@ -229,13 +229,11 @@ def _replay_verify(QKV, G, S, SLOT, LOG, PAST, Y, W: tl.constexpr, CAP: tl.const
     j = tl.arange(0, 128)
     addr = S + (slot * 12 + h) * 16384 + i[:, None] * 128 + j[None, :]
     s = tl.load(addr)
-    for t in range(tl.abs(past)):
-        r = source + 264 * t
+    for t in range(1, tl.abs(past)):
+        r = source + 264 * (t - 1)
         u = tl.load(r + i)
         k = tl.load(r + 128 + j)
         s = s * tl.load(r + 256) + u[:, None] * k[None, :]
-    # Only the previously accepted prefix updates the persistent state.
-    tl.store(addr, s)
     for t in range(W):
         q = tl.load(QKV + ((row * 20 + h // 3) * W + t) * 128 + j)
         k = tl.load(QKV + ((row * 20 + 4 + h // 3) * W + t) * 128 + j)
@@ -246,11 +244,15 @@ def _replay_verify(QKV, G, S, SLOT, LOG, PAST, Y, W: tl.constexpr, CAP: tl.const
         u = (v - tl.sum(s * k[None, :], 1)) * beta
         s = s + u[:, None] * k[None, :]
         tl.store(Y + ((row * W + t) * 12 + h) * 128 + i, tl.sum(s * q[None, :], 1))
-        record = dest + t * 264
-        tl.store(record + i, u)
-        if tile == 0:
-            tl.store(record + 128 + j, k)
-            tl.store(record + 256, decay)
+        if t == 0:
+            # The seed was already verified in the previous step.
+            tl.store(addr, s)
+        else:
+            record = dest + (t - 1) * 264
+            tl.store(record + i, u)
+            if tile == 0:
+                tl.store(record + 128 + j, k)
+                tl.store(record + 256, decay)
 
 
 def decode_gdn(x, w, conv, state, slots, log, past, accepted, width, block=64, sw=None, sa=None):

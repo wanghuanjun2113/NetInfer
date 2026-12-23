@@ -15,7 +15,7 @@ from . import PAGE, TP, VOCAB, kernels
 from .state import Batch, State, half_batches, verify
 from .weights import Delta, Layer, Matrix
 
-ABI = 2
+ABI = 3
 SHARD = VOCAB // TP
 
 

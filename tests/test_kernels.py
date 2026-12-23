@@ -59,10 +59,10 @@ class KernelTest(unittest.TestCase):
 
     def test_replay_with_reordered_slots_and_rejected_tails(self):
         # The reference saves the actual state after each accepted prefix. The
-        # device keeps one older matrix and a table of rank-one corrections.
+        # device saves the first (certain) row and logs only tentative updates.
         saved = torch.randn(3, 12, 128, 128)
         state = saved.clone().to(self.device)
-        log = torch.full((6, 12, 7, 264), torch.nan, device=self.device)
+        log = torch.full((6, 12, 6, 264), torch.nan, device=self.device)
         past = torch.zeros(3, dtype=torch.int32)
         for width, slots, keep in [(7, [1, 2], [7, 2]), (4, [2, 1], [1, 4]), (7, [1], [3]), (4, [1, 2], [2, 3])]:
             # Keep the oracle in FP32 so BF16 rounding differences in the CPU
@@ -74,8 +74,7 @@ class KernelTest(unittest.TestCase):
             kernels._replay_verify[(2, 12, len(slots))](
                 qkv.to(self.device), gates.to(self.device), state,
                 torch.tensor(slots, dtype=torch.int32, device=self.device), log, past[slots].to(self.device),
-                got, width, 7, 64)
-            torch.testing.assert_close(state.cpu()[slots], saved[slots], atol=1.e-4, rtol=.001)
+                got, width, 6, 64)
             want = []
             for i, (slot, count) in enumerate(zip(slots, keep)):
                 h = saved[slot]
@@ -87,6 +86,8 @@ class KernelTest(unittest.TestCase):
                     u = (v - (h * k[:, None]).sum(2)) * beta[:, None]
                     h = h + u[:, :, None] * k[:, None]
                     want.append((h * q[:, None]).sum(2))
+                    if j == 0:
+                        torch.testing.assert_close(state[slot].cpu(), h, atol=1.e-4, rtol=.001)
                     if j + 1 == count:
                         saved[slot] = h
                 past[slot] = count if past[slot] <= 0 else -count
