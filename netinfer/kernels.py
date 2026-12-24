@@ -5,7 +5,7 @@ import triton
 import triton.language as tl
 from triton.language.extra.cann.extension import extract_slice, insert_slice
 
-ABI = 9
+ABI = 10
 
 
 @triton.jit
@@ -212,7 +212,7 @@ def swiglu(x, weight=None, activation=None, *, paired=False):
 
 @triton.jit
 def _conv_gates(X, CONV, WEIGHTS, LOG_A, DT, SLOTS, ACCEPTED, QKV, GATES, SW, SA,
-                W: tl.constexpr, HISTORY: tl.constexpr):
+                W: tl.constexpr, HISTORY: tl.constexpr, PACK: tl.constexpr):
     h = tl.program_id(0)
     row = tl.program_id(1)
     t = tl.arange(0, W)
@@ -261,28 +261,33 @@ def _conv_gates(X, CONV, WEIGHTS, LOG_A, DT, SLOTS, ACCEPTED, QKV, GATES, SW, SA
         if h < 8:
             ratio = tl.where(h < 4, 0.08838834764831845, 1.)
             out *= (ratio * tl.rsqrt(tl.sum(out * out, 1) + 1.e-6))[:, None]
-        tl.store(QKV + ((row * 20 + h) * W + t[:, None]) * 128 + d[None, :], out)
+        if PACK:
+            # Each KV head group consumes one contiguous [K(8), Q(8)] tile.
+            # Value rows retain their order. No padded row reaches the update log.
+            dst = tl.where(h < 8, 2 * (h % 4) + (h < 4).to(tl.int32), h)
+            if W != 8:
+                out = insert_slice(tl.zeros((8, 128), tl.float32), out, (0, 0), (W, 128), (1, 1))
+            tl.store(QKV + ((row * 20 + dst) * 8 + tl.arange(0, 8)[:, None]) * 128 + d[None, :], out)
+        else:
+            tl.store(QKV + ((row * 20 + h) * W + t[:, None]) * 128 + d[None, :], out)
 
 
-def prepare_gdn(x, w, conv, slots, accepted, width, sw=None, sa=None):
+def prepare_gdn(x, w, conv, slots, accepted, width, sw=None, sa=None, packed=False):
     n = len(slots)
-    qkv = x.new_empty((n, 20, width, 128), dtype=torch.float32)
+    qkv = x.new_empty((n, 20, 8 if packed else width, 128), dtype=torch.float32)
     gates = x.new_empty((n, 2, width, 16), dtype=torch.float32)
-    _conv_gates[(21, n)](x, conv, w.conv, w.log_a, w.bias, slots, accepted, qkv, gates, sw, sa, width, conv.shape[1])
+    _conv_gates[(21, n)](x, conv, w.conv, w.log_a, w.bias, slots, accepted, qkv, gates, sw, sa,
+                         width, conv.shape[1], packed)
     return qkv, gates
 
 
 @triton.jit
-def _replay_verify(QKV, G, S, SLOT, LOG, PAST, Y, W: tl.constexpr, CAP: tl.constexpr, B: tl.constexpr):
-    tile, h, row = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+def _restore(S, SLOT, LOG, PAST, row, h, i, j, CAP: tl.constexpr):
     slot = tl.load(SLOT + row)
     past = tl.load(PAST + row)
     # The sign selects the read buffer. No tile overwrites keys another tile might still need.
     old = tl.where(past > 0, 1, 0)
     source = LOG + ((2 * slot + old) * 12 + h) * CAP * 264
-    dest = LOG + ((2 * slot + 1 - old) * 12 + h) * CAP * 264
-    i = tile * B + tl.arange(0, B)
-    j = tl.arange(0, 128)
     addr = S + (slot * 12 + h) * 16384 + i[:, None] * 128 + j[None, :]
     s = tl.load(addr)
     for t in range(1, tl.abs(past)):
@@ -290,6 +295,16 @@ def _replay_verify(QKV, G, S, SLOT, LOG, PAST, Y, W: tl.constexpr, CAP: tl.const
         u = tl.load(r + i)
         k = tl.load(r + 128 + j)
         s = s * tl.load(r + 256) + u[:, None] * k[None, :]
+    return s, addr, slot, old
+
+
+@triton.jit
+def _replay_verify(QKV, G, S, SLOT, LOG, PAST, Y, W: tl.constexpr, CAP: tl.constexpr, B: tl.constexpr):
+    tile, h, row = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    i = tile * B + tl.arange(0, B)
+    j = tl.arange(0, 128)
+    s, addr, slot, old = _restore(S, SLOT, LOG, PAST, row, h, i, j, CAP)
+    dest = LOG + ((2 * slot + 1 - old) * 12 + h) * CAP * 264
     for t in range(W):
         q = tl.load(QKV + ((row * 20 + h // 3) * W + t) * 128 + j)
         k = tl.load(QKV + ((row * 20 + 4 + h // 3) * W + t) * 128 + j)
@@ -311,11 +326,89 @@ def _replay_verify(QKV, G, S, SLOT, LOG, PAST, Y, W: tl.constexpr, CAP: tl.const
                 tl.store(record + 256, decay)
 
 
-def decode_gdn(x, w, conv, state, slots, log, past, accepted, width, block=64, sw=None, sa=None):
-    qkv, gates = prepare_gdn(x, w, conv, slots, accepted, width, sw, sa)
-    y = x.new_empty((len(slots) * width, 12, 128), dtype=torch.bfloat16)
-    _replay_verify[(128 // block, 12, len(slots))](qkv, gates, state, slots, log, past, y, width, log.shape[-2], block)
-    return y
+@triton.jit
+def _commit(S, SLOT, LOG, PAST, CAP: tl.constexpr):
+    tile, h, row = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    i = tile * 64 + tl.arange(0, 64)
+    j = tl.arange(0, 128)
+    state, addr, _, _ = _restore(S, SLOT, LOG, PAST, row, h, i, j, CAP)
+    tl.store(addr, state)
+
+
+def commit(state, slots, log, past):
+    _commit[(2, 12, len(slots))](state, slots, log, past, log.shape[-2])
+
+
+@triton.jit
+def _project(QKV, S, SLOT, A, B):
+    h, row = tl.program_id(0), tl.program_id(1)
+    slot = tl.load(SLOT + row)
+    i = tl.arange(0, 128)
+    t = tl.arange(0, 16)
+    qk = tl.load(QKV + (row * 10 + h // 3) * 2048 + t[:, None] * 128 + i[None, :])
+    state = tl.load(S + (slot * 12 + h) * 16384 + i[:, None] * 128 + i[None, :])
+    p = tl.dot(qk, tl.trans(state), input_precision="ieee")
+    g = tl.dot(qk, tl.trans(qk), input_precision="ieee")
+    tl.store(A + (row * 12 + h) * 2048 + t[:, None] * 128 + i[None, :], p)
+    tl.store(B + (row * 12 + h) * 256 + t[:, None] * 16 + t[None, :], g)
+
+
+@triton.jit
+def _gated(X, SW, SA, WEIGHT, QKV, G, SLOT, LOG, PAST, Y, A, B, W: tl.constexpr, CAP: tl.constexpr):
+    h, row = tl.program_id(0), tl.program_id(1)
+    slot = tl.load(SLOT + row)
+    old = tl.load(PAST + row)
+    dest = LOG + ((2 * slot + tl.where(old > 0, 0, 1)) * 12 + h) * CAP * 264
+    i = tl.arange(0, 128)
+    z = tl.arange(0, 16)
+    p = tl.load(A + (row * 12 + h) * 2048 + z[:, None] * 128 + i[None, :])
+    gram = tl.load(B + (row * 12 + h) * 256 + z[:, None] * 16 + z[None, :])
+    values = tl.zeros((W, 128), tl.float32)
+    for t in tl.static_range(W):
+        v = tl.load(QKV + ((row * 20 + 8 + h) * 8 + t) * 128 + i)
+        k = tl.load(QKV + (row * 10 + h // 3) * 2048 + t * 128 + i)
+        decay = tl.load(G + (row * 2 * W + t) * 16 + h)
+        beta = tl.load(G + ((row * 2 + 1) * W + t) * 16 + h)
+        p *= decay
+        u = (v - extract_slice(p, (t, 0), (1, 128), (1, 1)).reshape(128)) * beta
+        # Each rank-one state correction changes its projection on r by (k dot r) * u.
+        p += extract_slice(gram, (0, t), (16, 1), (1, 1)) * u[None, :]
+        out = extract_slice(p, (t + 8, 0), (1, 128), (1, 1)).reshape(128)
+        values = insert_slice(values, out[None, :], (t, 0), (1, 128), (1, 1))
+        r = dest + t * 264
+        tl.store(r + i, u)
+        tl.store(r + 128 + i, k)
+        tl.store(r + 256, decay)
+    pos = row * W + tl.arange(0, W)
+    c = 2560 + h * 128 + i
+    gate = tl.load(X + pos[:, None] * 4128 + c[None, :]).to(tl.float32)
+    if SW is not None:
+        factor = tl.load(SA + pos)[:, None] * tl.load(SW + c).to(tl.float32)[None, :]
+        gate = (gate * factor).to(tl.bfloat16).to(tl.float32)
+    values = values.to(tl.bfloat16).to(tl.float32)
+    inv = tl.rsqrt(tl.sum(values * values, 1) / 128. + 1.e-6)
+    weight = tl.load(WEIGHT + i).to(tl.float32)
+    result = values * inv[:, None] * weight[None, :] * (gate * tl.sigmoid(gate))
+    tl.store(Y + (pos[:, None] * 12 + h) * 128 + i[None, :], result)
+
+
+def decode_gdn(x, w, conv, state, slots, log, past, accepted, width, block=64, sw=None, sa=None,
+               project=False, ready=None):
+    n, cap = len(slots), log.shape[-2]
+    qkv, gates = prepare_gdn(x, w, conv, slots, accepted, width, sw, sa, project)
+    y = x.new_empty((n * width, 12, 128), dtype=torch.bfloat16)
+    if not project:
+        _replay_verify[(128 // block, 12, n)](qkv, gates, state, slots, log, past, y, width, cap, block)
+        return norm_gate(y, x, w.norm, sw, sa)
+    if ready is None:
+        commit(state, slots, log, past)
+    else:
+        torch.npu.current_stream().wait_event(ready)
+    projected = qkv.new_empty((n, 12, 16, 128))
+    gram = qkv.new_empty((n, 12, 16, 16))
+    _project[(12, n)](qkv, state, slots, projected, gram)
+    _gated[(12, n)](x, sw, sa, w.norm, qkv, gates, slots, log, past, y, projected, gram, width, cap)
+    return y.view(-1, 1536)
 
 
 @triton.jit(do_not_specialize=["n"])

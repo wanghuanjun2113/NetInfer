@@ -20,7 +20,7 @@ from .native import reduce
 from .state import Batch, State, half_batches, verify
 from .weights import Delta, Layer, Matrix
 
-ABI = 9
+ABI = 10
 SHARD = VOCAB // TP
 
 
@@ -103,12 +103,12 @@ def greedy(s: State, hidden, draft=False):
     return best[:, 1].gather(0, rank).flatten().int()
 
 
-def delta(x, w: Delta, s: State, b: Batch, i: int, scales=(None, None)):
+def delta(x, w: Delta, s: State, b: Batch, i: int, scales=(None, None), ready=None):
     conv, recurrent = s.conv[i], s.ssm[i]
     if not b.prefill and s.width > 1:
-        out = kernels.decode_gdn(x, w, conv, recurrent, b.slots, s.updates[i], b.replay,
-                                 b.accepted, b.width, sw=scales[0], sa=scales[1])
-        return kernels.norm_gate(out, x, w.norm, *scales)
+        return kernels.decode_gdn(x, w, conv, recurrent, b.slots, s.updates[i], b.replay,
+                                  b.accepted, b.width, sw=scales[0], sa=scales[1],
+                                  project=b.project, ready=ready)
     if b.prefill:
         if len(b.rows) == 1 and not len(x) % 64:
             packed = kernels.prefill_conv(x, w, conv, b.slots, b.cold, b.tail)
@@ -182,6 +182,14 @@ def full(x, w, s: State, b: Batch, i: int, scales=(None, None), prompt_kv=None):
 def layer(x, residual, w: Layer, s: State, b: Batch, i: int, sp=None):
     gdn = isinstance(w.attention, Delta)
     stream = s.transfer if not b.prefill and s.width > 1 else None
+    ready = None
+    if stream is not None and gdn and b.project:
+        # Commit the preceding accepted prefix in parallel with the new input projection.
+        j = i - i // 4
+        stream.wait_stream(torch.npu.current_stream())
+        with torch.npu.stream(stream):
+            kernels.commit(s.ssm[j], b.slots, s.updates[j], b.replay)
+            ready = stream.record_event()
     q, scale, residual = norm_quant(x, residual, w.before, gdn)
     # Fold W8 scales into the consumer where cheaper than the native epilogue.
     direct = not b.prefill and (not gdn or s.width > 1) and len(q) <= (32 if gdn else 128)
@@ -193,7 +201,7 @@ def layer(x, residual, w: Layer, s: State, b: Batch, i: int, sp=None):
         scales = None, None
     prefetch(stream, x, w.output, 8)
     if gdn:
-        x = delta(x, w.attention, s, b, i - i // 4, scales)
+        x = delta(x, w.attention, s, b, i - i // 4, scales, ready)
     else:
         x = full(x, w.attention, s, b, i // 4, scales)
         if i == 64 and b.prefill:

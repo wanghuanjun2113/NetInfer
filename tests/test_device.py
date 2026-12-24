@@ -234,6 +234,31 @@ class TestDevice(unittest.TestCase):
         torch.testing.assert_close(actual[64:], expected, atol=.001, rtol=.01)
         self.assertEqual(s.zero_state.count_nonzero().item(), 0)
 
+    def test_projected_prefix_survives_rejections_and_batch_changes(self):
+        w = Delta(torch.randn(4, 2560).bfloat16().npu(), torch.full((12,), -2.).npu(),
+                  torch.zeros(12).npu(), torch.ones(128).bfloat16().npu())
+        s = State(0, None, pages=32, drafts=6)
+        # Use slots 9..16 as serial references with different rejected suffixes.
+        pos, prev = [0] * 9, [1] * 9
+        for width, slots in [(7, range(1, 9)), (4, [7, 2]), (4, range(8, 0, -1)),
+                             (7, [4, 1, 3, 6]), (4, [1, 6, 7]), (7, range(1, 9))]:
+            rows = tuple(Row(i, pos[i], [0], accepted=prev[i]) for i in slots)
+            step = Step(False, rows, width)
+            x = torch.randn(len(slots) * width, 4128).bfloat16().npu()
+            b = Batch(s, step, decode_input(step).npu())
+            actual = delta(x, w, s, b, 0).cpu().float().view(len(slots), width, -1)
+            for j, row in enumerate(rows):
+                i = row.slot
+                count = (i + pos[i]) % width + 1
+                one = Step(False, (row._replace(slot=i + 8),), width)
+                values = x[j * width:(j + 1) * width].clone()
+                values[count:].mul_(-5.)
+                ref = delta(values, w, s, Batch(s, one, decode_input(one).npu()), 0).cpu().float()
+                cos = torch.cosine_similarity(actual[j, :count], ref[:count])
+                self.assertGreater(cos.min().item(), .9999)
+                pos[i] += count
+                prev[i] = count
+
     def test_changing_verify_width(self):
         w = Delta(torch.randn(4, 2560).bfloat16().npu(), torch.full((12,), -2.).npu(),
                   torch.zeros(12).npu(), torch.ones(128).bfloat16().npu())

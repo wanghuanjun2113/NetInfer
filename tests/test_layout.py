@@ -125,6 +125,25 @@ class TestLayout(unittest.TestCase):
                 self.assertEqual(result[i, :i + 1].tolist(), target[i, :i + 1].tolist())
                 self.assertEqual(result[i, i + 1:].tolist(), [-1] * (width - i - 1))
 
+    def test_projected_log_includes_seed_across_batch_changes(self):
+        self.s.width = 7
+        self.s.offset = torch.arange(7, dtype=torch.int32)
+
+        def decode(slots, width, counts):
+            rows = tuple(Row(i, 150, [2], accepted=a) for i, a in zip(slots, counts, strict=True))
+            step = Step(False, rows, width)
+            return Batch(self.s, step, decode_input(step))
+
+        wide = decode([2, 5, 3, 7], 7, [1] * 4)
+        self.assertTrue(wide.project)
+        self.assertEqual(wide.replay.tolist(), [0] * 4)
+        narrow = decode([7, 2], 4, [7, 1])
+        self.assertFalse(narrow.project)
+        self.assertEqual(narrow.replay.tolist(), [8, 2])
+        self.s.side[3] = 0  # A new request now uses this slot.
+        mixed = decode([2, 5, 3, 7], 7, [2, 3, 1, 4])
+        self.assertEqual(mixed.replay.tolist(), [-2, 4, 0, -4])
+
     def test_shorter_graph_replays_exact_prefix(self):
         self.s.width = 7
         self.s.offset = torch.arange(7, dtype=torch.int32)

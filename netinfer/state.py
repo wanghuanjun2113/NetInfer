@@ -26,8 +26,8 @@ class State:
         self.kv = [torch.empty((2, pages + n, 1, 16, PAGE, 16), dtype=torch.bfloat16, device="npu")
                    for _ in range(16 + bool(drafts))]
         self.ssm = torch.zeros((48, n, 12, 128, 128), dtype=torch.float32, device="npu")
-        # Double-buffer only tentative updates (128 correction, 128 key, 1 decay, 7 pad).
-        self.updates = torch.empty((48, 2 * n, 12, drafts, 264), dtype=torch.float32, device="npu")
+        # Double-buffer rank-one updates (128 correction, 128 key, 1 decay, 7 pad).
+        self.updates = torch.empty((48, 2 * n, 12, drafts + 1, 264), dtype=torch.float32, device="npu")
         self.side = torch.zeros(n, dtype=torch.int32, device="npu")
         self.zero_state = torch.zeros((SLOTS, 12, 128, 128), dtype=torch.float32, device="npu")
         self.conv = torch.zeros((48, n, 3 + drafts, 2560), dtype=torch.bfloat16, device="npu")
@@ -96,10 +96,13 @@ class Batch:
             self.pos = (pos[:, None] + offset).view(-1)
             self.state_ids = self.slots
             if state.width > 1:
-                # Zero at admission, then alternate the two history buffers on this slot.
+                # Sign selects the buffer. Magnitude 2 means the previous graph logged
+                # the seed too. Both kernels replay abs(replay)-1 updates for this slot.
                 side = state.side.index_select(0, self.slots)
-                self.replay = side * accepted
-                state.side.index_copy_(0, self.slots.long(), torch.where(side > 0, -1, 1).int())
+                self.replay = side.sign() * (accepted + (side.abs() == 2))
+                self.project = (self.width == 7 and n >= 4) or (self.width == 4 and n >= 8)
+                mark = 2 if self.project else 1
+                state.side.index_copy_(0, self.slots.long(), torch.where(side > 0, -mark, mark).int())
             self.cu = tuple(range(0, (n + 1) * self.width, self.width))
             self.starts = torch.arange(n + 1, device=device, dtype=torch.int32) * self.width
             self.counts = torch.cat((self.starts[:1], self.starts[1:] - self.starts[:-1]))
