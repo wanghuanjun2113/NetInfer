@@ -326,6 +326,15 @@ class TestDevice(unittest.TestCase):
                 graph.replay(Batch(s, step))
         self.assertIsNone(runner.match_prompt(Step(True, (Row(8, 1024, [1] * 3008),))))
 
+    def test_short_padded_graph_uses_smallest_available_size(self):
+        runner = Runner(self.s, None, False)
+        for n in (3072, 2560, 2304):
+            runner.prompt[n, 0, 0] = n
+        for n, selected in [(2049, 2304), (2304, 2304), (2305, 2560), (2561, 3072), (3072, 3072)]:
+            row = Row(3, 0, [1] * n)
+            self.assertEqual(runner.match_prompt(Step(True, (row,))), selected)
+            self.assertIsNone(runner.match_prompt(Step(True, (row, row._replace(slot=4)))))
+
     def test_three_row_graph_changes_slot_order_on_both_sides_of_cut(self):
         s = self.s
 
