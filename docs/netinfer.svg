@@ -1,0 +1,229 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1360" height="1324" viewBox="0 0 1360 1324" role="img" aria-labelledby="title description">
+<title id="title">NetInfer 四卡推理架构与自适应 MTP 投机解码</title>
+<desc id="description">NetInfer 以一个主进程协调四张 Ascend 910B4。四个 rank 通过 HCCL 对同一批请求执行张量并行计算。采用单层原生 MTP，按批次选择 3 或 6 个草稿，通过完整目标模型验证。下方以第三个草稿失配为例展示提交规则。</desc>
+<defs>
+<marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0,0 L10,5 L0,10 Z" fill="#203f5c"/></marker>
+    <marker id="reverse" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M10,0 L0,5 L10,10 Z" fill="#203f5c"/></marker>
+<marker id="teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0,0 L10,5 L0,10 Z" fill="#00766c"/></marker>
+<style>
+text {font-family:Arial,"PingFang SC","Heiti SC","Microsoft YaHei","Noto Sans CJK SC","Arial Unicode MS",sans-serif;fill:#193852;text-rendering:geometricPrecision}
+.panel {font-weight:700;font-size:30px}.sub {fill:#465e70}.black {fill:#192f40}.green {fill:#006d62}.orange {fill:#a45114}.white {fill:#fff}
+.node {fill:white;stroke:#607782;stroke-width:1.8}.blue {fill:#e6eff6;stroke:#597792}.teal {fill:#e4f3ef;stroke:#46857f}.sand {fill:#fdf0dd;stroke:#b57c40}.gray {fill:#f4f7f8;stroke:#758791}.frame{fill:#fff;stroke:#94a8b1;stroke-width:1.6}
+.flow,.ctrl,.bus,.ret {fill:none;stroke:#203f5c;stroke-width:2.3;stroke-linecap:round;stroke-linejoin:round}.flow,.ctrl{marker-end:url(#arrow)}.two{marker-start:url(#reverse)}.ctrl{stroke-dasharray:8 6}.ret{stroke:#00766c;marker-end:url(#teal)}
+.divider {stroke:#a5b1b3;stroke-width:1.4}.hair {stroke:#aec0c7;stroke-width:1.1}.mono {font-family:"SFMono-Regular",Menlo,Consolas,monospace;letter-spacing:-0.35px}
+</style>
+</defs>
+<rect width="1360" height="1324" fill="white"/>
+<g id="heading">
+<text x="39" y="57" font-size="40" font-weight="700" text-anchor="start" class="" >NetInfer 四卡推理架构</text>
+<text x="1321" y="54" font-size="23" font-weight="600" text-anchor="end" class="sub" >Qwen3.8-27B   /   W8A8   /   Ascend 910B4 × 4</text>
+<line x1="40" y1="79" x2="1320" y2="79" class="divider"/>
+</g>
+<g id="host"><title>netinfer/server.py · Service.drive  /  netinfer/scheduler.py · Scheduler  /  netinfer/runtime.py · Pool</title>
+<text x="39" y="123" font-size="30" font-weight="700" text-anchor="start" class="green" >A</text>
+<line x1="76" y1="98" x2="76" y2="126" class="divider"/>
+<text x="93" y="123" font-size="30" font-weight="700" text-anchor="start" class="panel" >请求调度与响应</text>
+<text x="1320" y="122" font-size="20" font-weight="400" text-anchor="end" class="sub" >主进程使用单个异步事件循环，最多同时有 16 条活跃请求</text>
+<g id="client"><title>POST /v1/completions 或 /v1/chat/completions</title>
+<rect x="40" y="151" width="181" height="123" class="node gray" />
+<text x="130.5" y="188" font-size="25" font-weight="650" text-anchor="middle" class="" >客户端</text>
+<text x="130.5" y="223" font-size="20" font-weight="500" text-anchor="middle" class="sub" >文本或 token ID</text>
+<text x="130.5" y="253" font-size="18" font-weight="500" text-anchor="middle" class="sub mono" >HTTP</text>
+</g>
+<g id="service"><title>netinfer/server.py  ·  Service.parse / completion / drive</title>
+<rect x="336" y="151" width="220" height="123" class="node blue" />
+<text x="446" y="188" font-size="25" font-weight="650" text-anchor="middle" class="" >HTTP 服务</text>
+<text x="446" y="223" font-size="20" font-weight="500" text-anchor="middle" class="sub" >分词与请求队列</text>
+<text x="446" y="253" font-size="18" font-weight="500" text-anchor="middle" class="sub mono" >Service.drive</text>
+</g>
+<g id="scheduler"><title>netinfer/scheduler.py  ·  Scheduler.schedule / commit / release</title>
+<rect x="680" y="151" width="260" height="123" class="node blue" />
+<text x="810" y="188" font-size="25" font-weight="650" text-anchor="middle" class="" >请求调度</text>
+<text x="810" y="223" font-size="20" font-weight="500" text-anchor="middle" class="sub" >组批、预留与回收 KV 页</text>
+<text x="810" y="253" font-size="18" font-weight="500" text-anchor="middle" class="sub mono" >Scheduler</text>
+</g>
+<g id="pool"><title>netinfer/runtime.py  ·  Pool.rpc / Pool.step</title>
+<rect x="1061" y="151" width="259" height="123" class="node blue" />
+<text x="1190.5" y="188" font-size="25" font-weight="650" text-anchor="middle" class="" >进程池</text>
+<text x="1190.5" y="223" font-size="20" font-weight="500" text-anchor="middle" class="sub" >四条独立进程管道</text>
+<text x="1190.5" y="253" font-size="18" font-weight="500" text-anchor="middle" class="sub mono" >Pool.step</text>
+</g>
+<path d="M221 194 H336" class="flow" />
+<path d="M336 248 H221" class="ret" />
+<text x="278.5" y="182" font-size="18" font-weight="500" text-anchor="middle" class="" >POST</text>
+<text x="278.5" y="237" font-size="18" font-weight="500" text-anchor="middle" class="green" >SSE / JSON</text>
+<path d="M556 194 H680" class="flow" />
+<path d="M680 248 H556" class="ret" />
+<text x="618" y="182" font-size="18" font-weight="500" text-anchor="middle" class="" >Request</text>
+<text x="618" y="237" font-size="18" font-weight="500" text-anchor="middle" class="green" >token ID</text>
+<path d="M940 194 H1061" class="flow" />
+<path d="M1061 248 H940" class="ret" />
+<text x="1000.5" y="182" font-size="18" font-weight="500" text-anchor="middle" class="" >Step</text>
+<text x="1000.5" y="237" font-size="18" font-weight="500" text-anchor="middle" class="green" >验证结果</text>
+</g>
+<g id="tp4"><title>netinfer/runtime.py · worker  /  torch.distributed · HCCL</title>
+<text x="39" y="342" font-size="30" font-weight="700" text-anchor="start" class="green" >B</text>
+<line x1="76" y1="317" x2="76" y2="345" class="divider"/>
+<text x="93" y="342" font-size="30" font-weight="700" text-anchor="start" class="panel" >四卡张量并行</text>
+<text x="315" y="340" font-size="20" font-weight="500" text-anchor="start" class="sub" >TP4  ·  四个进程协同执行同一批请求</text>
+<path d="M1124 382 V274" class="ret" />
+<text x="1109" y="330" font-size="19" font-weight="600" text-anchor="end" class="green" >rank 0 回传 token ID</text>
+<path d="M1290 274 V358 H1320 V686" class="bus" />
+<text x="1274" y="330" font-size="19" font-weight="500" text-anchor="end" class="" >下发同一 Step</text>
+<g id="rank-local"><title>netinfer/graph.py · Runner.__call__  /  netinfer/model.py · forward  /  netinfer/state.py · State</title>
+<rect x="40" y="382" width="743" height="338" class="frame" />
+<text x="62" y="418" font-size="24" font-weight="650" text-anchor="start" class="" >单个工作进程的执行路径</text>
+<text x="762" y="417" font-size="19" font-weight="500" text-anchor="end" class="mono sub" >graph.Runner</text>
+<rect x="61" y="440" width="337" height="82" class="node blue" />
+<rect x="426" y="440" width="336" height="82" class="node blue" />
+<text x="229.5" y="473" font-size="23" font-weight="650" text-anchor="middle" class="" >预填充  Prefill</text>
+<text x="229.5" y="504" font-size="19" font-weight="400" text-anchor="middle" class="black" >每步最多 8,192 个输入 token</text>
+<text x="594" y="473" font-size="23" font-weight="650" text-anchor="middle" class="" >解码  Decode</text>
+<text x="594" y="504" font-size="19" font-weight="400" text-anchor="middle" class="black" >按批量及验证宽度回放计算图</text>
+<path d="M229.5 522 V554" class="flow" />
+<path d="M594 522 V554" class="flow" />
+<rect x="61" y="554" width="701" height="62" class="node blue" />
+<text x="411.5" y="593" font-size="23" font-weight="600" text-anchor="middle" class="" >主模型 64 层   ·   48 层 GDN + 16 层全注意力</text>
+<path d="M411.5 616 V649" class="flow two" />
+<rect x="61" y="649" width="701" height="51" class="node teal" />
+<text x="411.5" y="682" font-size="19" font-weight="550" text-anchor="middle" class="green" >常驻状态    ·    W8 权重分片    /    BF16 KV 缓存    /    FP32 递推状态</text>
+</g>
+<g id="collectives"><title>netinfer/runtime.py · worker  /  netinfer/native.py · reduce</title>
+<rect x="818" y="382" width="142" height="338" class="node teal" />
+<text x="889" y="429" font-size="25" font-weight="700" text-anchor="middle" class="green" >HCCL</text>
+<text x="889" y="459" font-size="20" font-weight="500" text-anchor="middle" class="green" >集合通信</text>
+<line x1="833" y1="487" x2="945" y2="487" class="hair"/>
+<text x="889" y="525" font-size="20" font-weight="550" text-anchor="middle" class="" >预填充组</text>
+<text x="889" y="554" font-size="19" font-weight="550" text-anchor="middle" class="sub" >HOST</text>
+<line x1="833" y1="585" x2="945" y2="585" class="hair"/>
+<text x="889" y="631" font-size="20" font-weight="550" text-anchor="middle" class="" >默认组</text>
+<text x="889" y="660" font-size="19" font-weight="550" text-anchor="middle" class="sub" >AIV</text>
+</g>
+<g id="worker-0"><title>rank 0 同时持有主模型和 MTP 的本地分片</title>
+<rect x="1022" y="382" width="254" height="68" class="node blue" />
+<text x="1080" y="424" font-size="23" font-weight="650" text-anchor="middle" class="" >rank 0</text>
+<line x1="1138" y1="396" x2="1138" y2="436" class="hair"/>
+<text x="1206" y="424" font-size="22" font-weight="550" text-anchor="middle" class="sub" >NPU 0</text>
+<path d="M960 416 H1022" class="flow two" />
+<path d="M1320 416 H1276" class="flow" />
+<circle cx="1320" cy="416" r="3.5" fill="#203f5c"/>
+</g>
+<g id="worker-1"><title>rank 1 同时持有主模型和 MTP 的本地分片</title>
+<rect x="1022" y="472" width="254" height="68" class="node blue" />
+<text x="1080" y="514" font-size="23" font-weight="650" text-anchor="middle" class="" >rank 1</text>
+<line x1="1138" y1="486" x2="1138" y2="526" class="hair"/>
+<text x="1206" y="514" font-size="22" font-weight="550" text-anchor="middle" class="sub" >NPU 1</text>
+<path d="M960 506 H1022" class="flow two" />
+<path d="M1320 506 H1276" class="flow" />
+<circle cx="1320" cy="506" r="3.5" fill="#203f5c"/>
+</g>
+<g id="worker-2"><title>rank 2 同时持有主模型和 MTP 的本地分片</title>
+<rect x="1022" y="562" width="254" height="68" class="node blue" />
+<text x="1080" y="604" font-size="23" font-weight="650" text-anchor="middle" class="" >rank 2</text>
+<line x1="1138" y1="576" x2="1138" y2="616" class="hair"/>
+<text x="1206" y="604" font-size="22" font-weight="550" text-anchor="middle" class="sub" >NPU 2</text>
+<path d="M960 596 H1022" class="flow two" />
+<path d="M1320 596 H1276" class="flow" />
+<circle cx="1320" cy="596" r="3.5" fill="#203f5c"/>
+</g>
+<g id="worker-3"><title>rank 3 同时持有主模型和 MTP 的本地分片</title>
+<rect x="1022" y="652" width="254" height="68" class="node blue" />
+<text x="1080" y="694" font-size="23" font-weight="650" text-anchor="middle" class="" >rank 3</text>
+<line x1="1138" y1="666" x2="1138" y2="706" class="hair"/>
+<text x="1206" y="694" font-size="22" font-weight="550" text-anchor="middle" class="sub" >NPU 3</text>
+<path d="M960 686 H1022" class="flow two" />
+<path d="M1320 686 H1276" class="flow" />
+</g>
+</g>
+<line x1="40" y1="752" x2="1320" y2="752" class="divider"/>
+<g id="decode"><title>netinfer/model.py · propose / forward  /  netinfer/state.py · verify  /  netinfer/scheduler.py · Scheduler.commit</title>
+<text x="39" y="800" font-size="30" font-weight="700" text-anchor="start" class="green" >C</text>
+<line x1="76" y1="775" x2="76" y2="803" class="divider"/>
+<text x="93" y="800" font-size="30" font-weight="700" text-anchor="start" class="panel" >自适应 MTP 投机解码</text>
+<text x="1320" y="798" font-size="20" font-weight="400" text-anchor="end" class="sub" >主模型与内置 MTP 层共享四张卡，草稿深度按批次选择</text>
+<g id="width"><title>netinfer/scheduler.py · Scheduler.schedule / commit，初值 0.5，平滑系数 1/8</title>
+<rect x="40" y="850" width="252" height="128" class="node gray" />
+<text x="166" y="886" font-size="24" font-weight="650" text-anchor="middle" class="" >选择草稿数 K</text>
+<text x="166" y="922" font-size="20" font-weight="500" text-anchor="middle" class="black" >批次均值 ≤ 50% 选 3</text>
+<text x="166" y="953" font-size="19" font-weight="400" text-anchor="middle" class="sub" >批次均值 > 50% 选 6</text>
+</g>
+<g id="draft-chain"><title>netinfer/model.py · propose 先算下一轮首个草稿，forward 串行补齐后续草稿</title>
+<rect x="345" y="850" width="257" height="128" class="node sand" />
+<text x="473.5" y="886" font-size="24" font-weight="650" text-anchor="middle" class="orange" >MTP 串行补齐草稿</text>
+<text x="473.5" y="922" font-size="20" font-weight="500" text-anchor="middle" class="black" >第一个草稿已提前生成</text>
+<text x="473.5" y="953" font-size="19" font-weight="400" text-anchor="middle" class="sub" >复用单层 MTP · W8 词表头</text>
+</g>
+<g id="target-verify"><title>netinfer/model.py · forward 和 greedy  /  netinfer/state.py · verify</title>
+<rect x="655" y="850" width="321" height="128" class="node blue" />
+<text x="815.5" y="886" font-size="24" font-weight="650" text-anchor="middle" class="" >主模型并行验证</text>
+<text x="815.5" y="922" font-size="20" font-weight="500" text-anchor="middle" class="black" >一次前向计算 K + 1 个位置</text>
+<text x="815.5" y="953" font-size="19" font-weight="400" text-anchor="middle" class="sub" >BF16 目标词表头</text>
+</g>
+<g id="commit"><title>netinfer/state.py · verify  /  netinfer/scheduler.py · Scheduler.commit</title>
+<rect x="1029" y="850" width="291" height="128" class="node teal" />
+<text x="1174.5" y="886" font-size="24" font-weight="650" text-anchor="middle" class="green" >提交验证结果</text>
+<text x="1174.5" y="922" font-size="20" font-weight="500" text-anchor="middle" class="black" >连续命中的草稿前缀</text>
+<text x="1174.5" y="953" font-size="19" font-weight="400" text-anchor="middle" class="sub" >再加纠正或奖励 token</text>
+</g>
+<path d="M292 914 H345" class="flow" />
+<path d="M602 914 H655" class="flow" />
+<path d="M976 914 H1029" class="ret" />
+<path d="M1174 978 V1020 H166 V978" class="ctrl" />
+<rect x="311" y="1000" width="718" height="38" class="" fill="white"/>
+<text x="670" y="1027" font-size="20" font-weight="500" text-anchor="middle" class="sub" >每个请求记录前三个草稿全中的移动平均值，下一轮对解码批次取均值</text>
+</g>
+<g id="example"><title>三个草稿 A、B、C 的验证示例。A 和 B 命中，C 被纠正为 D。</title>
+<rect x="40" y="1060" width="1280" height="130" class="frame" />
+<text x="64" y="1107" font-size="23" font-weight="650" text-anchor="start" class="" >验证示例</text>
+<text x="64" y="1144" font-size="21" font-weight="600" text-anchor="start" class="sub" >K = 3</text>
+<line x1="193" y1="1080" x2="193" y2="1170" class="hair"/>
+<text x="312" y="1098" font-size="20" font-weight="550" text-anchor="middle" class="" >MTP 草稿</text>
+<rect x="229" y="1112" width="50" height="50" class="node sand" />
+<text x="254" y="1145" font-size="24" font-weight="650" text-anchor="middle" class="orange" >A</text>
+<rect x="287" y="1112" width="50" height="50" class="node sand" />
+<text x="312" y="1145" font-size="24" font-weight="650" text-anchor="middle" class="orange" >B</text>
+<rect x="345" y="1112" width="50" height="50" class="node sand" />
+<text x="370" y="1145" font-size="24" font-weight="650" text-anchor="middle" class="orange" >C</text>
+<path d="M417 1137 H467" class="flow" />
+<text x="573" y="1098" font-size="20" font-weight="550" text-anchor="middle" class="" >主模型前三个预测</text>
+<rect x="490" y="1112" width="50" height="50" class="node teal" />
+<text x="515" y="1145" font-size="24" font-weight="650" text-anchor="middle" class="green" >A</text>
+<rect x="548" y="1112" width="50" height="50" class="node teal" />
+<text x="573" y="1145" font-size="24" font-weight="650" text-anchor="middle" class="green" >B</text>
+<rect x="606" y="1112" width="50" height="50" class="node blue" />
+<text x="631" y="1145" font-size="24" font-weight="650" text-anchor="middle" class="" >D</text>
+<path d="M679 1137 H729" class="flow" />
+<text x="835" y="1098" font-size="20" font-weight="550" text-anchor="middle" class="" >实际提交</text>
+<rect x="752" y="1112" width="50" height="50" class="node teal" />
+<text x="777" y="1145" font-size="24" font-weight="650" text-anchor="middle" class="green" >A</text>
+<rect x="810" y="1112" width="50" height="50" class="node teal" />
+<text x="835" y="1145" font-size="24" font-weight="650" text-anchor="middle" class="green" >B</text>
+<rect x="868" y="1112" width="50" height="50" class="node blue" />
+<text x="893" y="1145" font-size="24" font-weight="650" text-anchor="middle" class="" >D</text>
+<line x1="959" y1="1080" x2="959" y2="1170" class="hair"/>
+<text x="985" y="1101" font-size="21" font-weight="600" text-anchor="start" class="" >A、B 命中，以 D 替换 C。</text>
+<text x="985" y="1135" font-size="19" font-weight="450" text-anchor="start" class="sub" >若 3 个草稿全部命中，</text>
+<text x="985" y="1163" font-size="19" font-weight="450" text-anchor="start" class="sub" >主模型会再给出 1 个 token。</text>
+</g>
+<g id="reload"><title>netinfer/server.py · Service.drive  /  netinfer/runtime.py · Pool.reload</title>
+<rect x="40" y="1202" width="1280" height="55" class="" fill="transparent" pointer-events="all"/>
+<text x="40" y="1239" font-size="22" font-weight="650" text-anchor="start" class="" >热更新</text>
+<text x="162" y="1239" font-size="20" font-weight="600" text-anchor="middle" class="sub" >SIGHUP</text>
+<path d="M221 1232 H270" class="ctrl" />
+<text x="345" y="1239" font-size="21" font-weight="500" text-anchor="middle" class="" >排空请求</text>
+<path d="M420 1232 H469" class="ctrl" />
+<text x="680" y="1239" font-size="21" font-weight="500" text-anchor="middle" class="" >四卡加载 model.py 和 kernels.py</text>
+<path d="M891 1232 H940" class="ctrl" />
+<text x="1143" y="1239" font-size="21" font-weight="500" text-anchor="middle" class="" >探针一致则提交，否则回退</text>
+</g>
+<g id="legend">
+<line x1="40" y1="1267" x2="1320" y2="1267" class="divider"/>
+<text x="40" y="1303" font-size="18" font-weight="600" text-anchor="start" class="sub" >NetInfer     /     c4d2385</text>
+<path d="M549 1297 H596" class="flow" />
+<text x="609" y="1303" font-size="18" font-weight="500" text-anchor="start" class="sub" >请求与计算</text>
+<path d="M779 1297 H826" class="ret" />
+<text x="839" y="1303" font-size="18" font-weight="500" text-anchor="start" class="sub" >结果回传</text>
+<path d="M997 1297 H1044" class="ctrl" />
+<text x="1057" y="1303" font-size="18" font-weight="500" text-anchor="start" class="sub" >控制与反馈</text>
+</g>
+</svg>

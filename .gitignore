@@ -6,3 +6,19 @@ __pycache__/
 .DS_Store
 .cache/
 /netinfer/w8.so
+
+# Local runtime files
+*.safetensors
+*.safetensors.index.json
+*.gguf
+*.pt
+*.pth
+*.ckpt
+*.log
+.env
+.env.*
+/models/
+/weights/
+/outputs/
+/logs/
+/tasks/

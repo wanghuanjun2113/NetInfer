@@ -1,0 +1,235 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 1036" width="1440" height="1036" role="img" aria-labelledby="title description">
+<title id="title">NetInfer 推理框架分层图</title>
+<desc id="description">主进程包括服务接入层和调度管理层。每个工作进程包括 Worker 执行层、模型层和算子层。底层框架和算子库依赖昇腾软件栈，硬件是鲲鹏 CPU 和四张 Ascend 910B4。调度器维护逻辑页，工作进程维护本卡的缓存和状态。</desc>
+<defs><style>
+text{font-family:Arial,"PingFang SC","Heiti SC","Microsoft YaHei","Noto Sans CJK SC","Arial Unicode MS",sans-serif;fill:#173651;text-anchor:middle;text-rendering:geometricPrecision}
+.muted{fill:#425969}.teal{fill:#06695f}.brown{fill:#884517}.white{fill:#fff}.mono{font-family:Menlo,Consolas,monospace;letter-spacing:-.35px}.line{stroke-width:1.35;stroke:#98aebc}.name{font-size:25px;font-weight:650}.hint{font-size:19px;font-weight:450;fill:#465b6a}.band{font-size:25px;font-weight:700}
+</style></defs>
+<rect width="1440" height="1036" fill="#fff"/>
+<g id="heading">
+<text x="32" y="57" font-size="40" font-weight="700" class="" style="text-anchor:start">NetInfer  分层架构图</text>
+<text x="1408" y="55" font-size="24" font-weight="600" class="muted" style="text-anchor:end">Qwen3.8-27B   ·   W8A8   ·   4 × Ascend 910B4   ·   TP4</text>
+<path d="M32 82 L1408 82" stroke="#1c4264" stroke-width="2.1" />
+</g>
+<g id="host">
+<g id="main-process">
+<rect x="32" y="104" width="60" height="188" fill="#1c4264" stroke="none" stroke-width="1.5"/>
+<text x="62" y="175" font-size="24" font-weight="650" class="white" style="text-anchor:middle">主</text>
+<text x="62" y="206" font-size="24" font-weight="650" class="white" style="text-anchor:middle">进</text>
+<text x="62" y="237" font-size="24" font-weight="650" class="white" style="text-anchor:middle">程</text>
+</g>
+<g id="access-layer">
+<rect x="104" y="104" width="185" height="88" fill="#e3edf6" stroke="#8da7be" stroke-width="1.5"/>
+<text x="196.5" y="146" font-size="25" font-weight="700" class="" style="text-anchor:middle">服务接入层</text>
+<text x="196.5" y="174" font-size="17" font-weight="500" class="muted mono" style="text-anchor:middle">Service</text>
+</g>
+<g id="http"><title>server.py:186  ·  Service.app 和 Service.completion 提供文本补全与聊天补全接口。</title>
+<rect x="301" y="104" width="267.75" height="88" fill="#f6f9fc" stroke="#8da7be" stroke-width="1.5"/>
+<text x="434.875" y="147" font-size="24" font-weight="650" class="" style="text-anchor:middle">HTTP 接口</text>
+<text x="434.875" y="175" font-size="19" font-weight="400" class="muted" style="text-anchor:middle">文本补全与聊天</text>
+</g>
+<g id="tokenize"><title>server.py:92  ·  Service.parse 解析输入文本或 token ID，聊天请求使用模型自带模板。</title>
+<rect x="580.75" y="104" width="267.75" height="88" fill="#f6f9fc" stroke="#8da7be" stroke-width="1.5"/>
+<text x="714.625" y="147" font-size="24" font-weight="650" class="" style="text-anchor:middle">输入处理</text>
+<text x="714.625" y="175" font-size="19" font-weight="400" class="muted" style="text-anchor:middle">分词与聊天模板</text>
+</g>
+<g id="response"><title>server.py:121  ·  每条请求有独立响应队列。连接中断时，服务会通知调度器取消请求。</title>
+<rect x="860.5" y="104" width="267.75" height="88" fill="#f6f9fc" stroke="#8da7be" stroke-width="1.5"/>
+<text x="994.375" y="147" font-size="24" font-weight="650" class="" style="text-anchor:middle">响应管理</text>
+<text x="994.375" y="175" font-size="19" font-weight="400" class="muted" style="text-anchor:middle">流式 SSE · 整段 JSON</text>
+</g>
+<g id="metrics"><title>server.py:71  ·  健康端点返回代码版本，指标端点报告排队、KV 占用和投机计数。</title>
+<rect x="1140.25" y="104" width="267.75" height="88" fill="#f6f9fc" stroke="#8da7be" stroke-width="1.5"/>
+<text x="1274.125" y="147" font-size="24" font-weight="650" class="" style="text-anchor:middle">服务监控</text>
+<text x="1274.125" y="175" font-size="19" font-weight="400" class="muted" style="text-anchor:middle">/health  ·  /metrics</text>
+</g>
+<g id="schedule-layer">
+<rect x="104" y="204" width="185" height="88" fill="#e3edf6" stroke="#8da7be" stroke-width="1.5"/>
+<text x="196.5" y="246" font-size="25" font-weight="700" class="" style="text-anchor:middle">调度管理层</text>
+<text x="196.5" y="274" font-size="17" font-weight="500" class="muted mono" style="text-anchor:middle">Scheduler · Pool</text>
+</g>
+<g id="requests"><title>scheduler.py:48  ·  Scheduler 保存 pending 和 active，管理请求的接纳、完成与取消。</title>
+<rect x="301" y="204" width="267.75" height="88" fill="#f6f9fc" stroke="#8da7be" stroke-width="1.5"/>
+<text x="434.875" y="247" font-size="24" font-weight="650" class="" style="text-anchor:middle">请求管理</text>
+<text x="434.875" y="275" font-size="19" font-weight="400" class="muted" style="text-anchor:middle">等待队列与活跃请求</text>
+</g>
+<g id="batching"><title>scheduler.py:82  ·  Scheduler.schedule 组织 Step，选择预填充或解码，并确定本批次的草稿深度。</title>
+<rect x="580.75" y="204" width="267.75" height="88" fill="#f6f9fc" stroke="#8da7be" stroke-width="1.5"/>
+<text x="714.625" y="247" font-size="24" font-weight="650" class="" style="text-anchor:middle">批次调度</text>
+<text x="714.625" y="275" font-size="19" font-weight="400" class="muted" style="text-anchor:middle">分块预填充 · 解码组批</text>
+</g>
+<g id="kv-control"><title>scheduler.py:65  ·  调度器管理页编号与请求槽位。按输入长度、最大输出和草稿空间预留，每页 128 个 token。</title>
+<rect x="860.5" y="204" width="267.75" height="88" fill="#fdf3e4" stroke="#c49665" stroke-width="1.5"/>
+<text x="994.375" y="247" font-size="24" font-weight="650" class="brown" style="text-anchor:middle">KV 缓存管理</text>
+<text x="994.375" y="275" font-size="19" font-weight="400" class="muted" style="text-anchor:middle">请求槽位 · 页分配与回收</text>
+</g>
+<g id="coordinator"><title>runtime.py:157  ·  Pool 启动四个子进程并协调通信。热更新前排空请求，以四卡探针结果决定提交或回退。</title>
+<rect x="1140.25" y="204" width="267.75" height="88" fill="#f6f9fc" stroke="#8da7be" stroke-width="1.5"/>
+<text x="1274.125" y="247" font-size="24" font-weight="650" class="" style="text-anchor:middle">Worker 管理</text>
+<text x="1274.125" y="275" font-size="19" font-weight="400" class="muted" style="text-anchor:middle">进程池、通信与热更新</text>
+</g>
+</g>
+<path d="M32 315 L469.5 315" stroke="#9aadb9" stroke-width="1.4" stroke-dasharray="7 5"/>
+<path d="M970.5 315 L1408 315" stroke="#9aadb9" stroke-width="1.4" stroke-dasharray="7 5"/>
+<text x="720" y="321" font-size="18" font-weight="500" class="muted" style="text-anchor:middle">进程边界     ·     4 条独立管道     ·     multiprocessing.Pipe</text>
+<g id="workers">
+<g id="rank-scope">
+<rect x="32" y="338" width="60" height="350" fill="#12685f" stroke="none" stroke-width="1.5"/>
+<text x="62" y="459" font-size="24" font-weight="650" class="white" style="text-anchor:middle">工</text>
+<text x="62" y="490" font-size="24" font-weight="650" class="white" style="text-anchor:middle">作</text>
+<text x="62" y="521" font-size="24" font-weight="650" class="white" style="text-anchor:middle">进</text>
+<text x="62" y="552" font-size="24" font-weight="650" class="white" style="text-anchor:middle">程</text>
+<text x="62" y="583" font-size="21" font-weight="650" class="white" style="text-anchor:middle">×4</text>
+</g>
+<g id="worker-layer">
+<rect x="104" y="338" width="185" height="150" fill="#def0ed" stroke="#81a8a3" stroke-width="1.5"/>
+<text x="196.5" y="411" font-size="23" font-weight="700" class="teal" style="text-anchor:middle">Worker 执行层</text>
+<text x="196.5" y="439" font-size="17" font-weight="500" class="muted mono" style="text-anchor:middle">runtime.worker</text>
+</g>
+<g id="rank-group"><title>runtime.py:73  ·  四个进程分别绑定 NPU 0 至 3，每个都运行同一套模块。进程独立持有本地权重和缓存，只有 rank 0 将 token ID 回传主进程。</title>
+<rect x="301" y="338" width="1107" height="49" fill="#deefeb" stroke="#77a39f" stroke-width="1.5"/>
+<text x="854.5" y="370" font-size="21" font-weight="600" class="teal" style="text-anchor:middle">四个 Worker 结构相同，每个进程绑定一张 NPU，持有本地权重分片</text>
+</g>
+<g id="runner"><title>graph.py:214  ·  Runner 将主进程的 Step 绑定到本地 State，按输入形状选择计算图或直接执行。</title>
+<rect x="301" y="400" width="267.75" height="88" fill="#f4faf8" stroke="#81a8a3" stroke-width="1.5"/>
+<text x="434.875" y="443" font-size="24" font-weight="650" class="" style="text-anchor:middle">模型执行器</text>
+<text x="434.875" y="471" font-size="19" font-weight="400" class="muted" style="text-anchor:middle">Runner · Batch</text>
+</g>
+<g id="graphs"><title>graph.py:173  ·  Runner 管理 PromptGraph 和 DecodeGraph，解码图覆盖 1 至 16 路、4 和 7 两种验证宽度。</title>
+<rect x="580.75" y="400" width="267.75" height="88" fill="#f4faf8" stroke="#81a8a3" stroke-width="1.5"/>
+<text x="714.625" y="443" font-size="24" font-weight="650" class="" style="text-anchor:middle">计算图管理</text>
+<text x="714.625" y="471" font-size="19" font-weight="400" class="muted" style="text-anchor:middle">预填充图与解码图</text>
+</g>
+<g id="kv-state"><title>state.py:13  ·  每张卡的 State 保存 BF16 分页 KV、FP32 递推状态和卷积历史。State.admit 将分配到的页号写入本卡页表。</title>
+<rect x="860.5" y="400" width="267.75" height="88" fill="#fdf3e4" stroke="#c49665" stroke-width="1.5"/>
+<text x="994.375" y="443" font-size="24" font-weight="650" class="brown" style="text-anchor:middle">设备端缓存</text>
+<text x="994.375" y="471" font-size="19" font-weight="400" class="muted" style="text-anchor:middle">分页 KV 与 GDN 递推状态</text>
+</g>
+<g id="loader"><title>weights.py:90  ·  按 rank 读取 safetensors 权重，建立 W8A8 投影、目标词表与单层 MTP 的本地权重。</title>
+<rect x="1140.25" y="400" width="267.75" height="88" fill="#f4faf8" stroke="#81a8a3" stroke-width="1.5"/>
+<text x="1274.125" y="443" font-size="24" font-weight="650" class="" style="text-anchor:middle">权重管理</text>
+<text x="1274.125" y="471" font-size="19" font-weight="400" class="muted" style="text-anchor:middle">safetensors · TP 分片</text>
+</g>
+<g id="model-layer">
+<rect x="104" y="500" width="185" height="88" fill="#def0ed" stroke="#81a8a3" stroke-width="1.5"/>
+<text x="196.5" y="542" font-size="25" font-weight="700" class="teal" style="text-anchor:middle">模型层</text>
+<text x="196.5" y="570" font-size="17" font-weight="500" class="muted mono" style="text-anchor:middle">model.py</text>
+</g>
+<g id="backbone"><title>weights.py:148  ·  64 层主干按每 3 层 GDN 加 1 层全注意力排列，每层均包含前馈网络。</title>
+<rect x="301" y="500" width="361" height="88" fill="#f4faf8" stroke="#81a8a3" stroke-width="1.5"/>
+<text x="481.5" y="543" font-size="24" font-weight="650" class="" style="text-anchor:middle">Qwen3.8-27B 主干</text>
+<text x="481.5" y="571" font-size="19" font-weight="400" class="muted" style="text-anchor:middle">48 层 GDN + 16 层全注意力</text>
+</g>
+<g id="mtp"><title>model.py:385  ·  同一 MTP 层串行补齐草稿，主模型在一次前向中并行验证该批次的多个位置。</title>
+<rect x="674" y="500" width="361" height="88" fill="#f4faf8" stroke="#81a8a3" stroke-width="1.5"/>
+<text x="854.5" y="543" font-size="24" font-weight="650" class="" style="text-anchor:middle">原生 MTP</text>
+<text x="854.5" y="571" font-size="19" font-weight="400" class="muted" style="text-anchor:middle">单层复用 · 3 或 6 个草稿</text>
+</g>
+<g id="decoding"><title>state.py:141  ·  主模型保留 BF16 目标词表头。verify 接受连续命中的前缀，并带回纠正或奖励 token。</title>
+<rect x="1047" y="500" width="361" height="88" fill="#f4faf8" stroke="#81a8a3" stroke-width="1.5"/>
+<text x="1227.5" y="543" font-size="24" font-weight="650" class="" style="text-anchor:middle">解码与投机验证</text>
+<text x="1227.5" y="571" font-size="19" font-weight="400" class="muted" style="text-anchor:middle">贪心选词 · 前缀校验</text>
+</g>
+<g id="ops-layer">
+<rect x="104" y="600" width="185" height="88" fill="#def0ed" stroke="#81a8a3" stroke-width="1.5"/>
+<text x="196.5" y="642" font-size="25" font-weight="700" class="teal" style="text-anchor:middle">算子层</text>
+<text x="196.5" y="670" font-size="17" font-weight="500" class="muted mono" style="text-anchor:middle">kernels · native</text>
+</g>
+<g id="quant"><title>native.py:45  ·  调用 torch_npu 量化矩阵乘。发布包的 w8.so 为特定预填充投影提供 CATLASS 实现。</title>
+<rect x="301" y="600" width="267.75" height="88" fill="#f4faf8" stroke="#81a8a3" stroke-width="1.5"/>
+<text x="434.875" y="643" font-size="24" font-weight="650" class="" style="text-anchor:middle">W8A8 矩阵计算</text>
+<text x="434.875" y="671" font-size="19" font-weight="400" class="muted" style="text-anchor:middle">量化投影 · CATLASS</text>
+</g>
+<g id="attention"><title>model.py:106  ·  全注意力使用融合推理注意力接口。线性注意力的预填充与解码分别调用对应的 GDN 算子。</title>
+<rect x="580.75" y="600" width="267.75" height="88" fill="#f4faf8" stroke="#81a8a3" stroke-width="1.5"/>
+<text x="714.625" y="643" font-size="24" font-weight="650" class="" style="text-anchor:middle">注意力与递推</text>
+<text x="714.625" y="671" font-size="19" font-weight="400" class="muted" style="text-anchor:middle">融合注意力 · GDN</text>
+</g>
+<g id="custom"><title>kernels.py:50  ·  Triton 算子融合 QKV 归一化、旋转位置编码、缓存写入以及门控等计算。</title>
+<rect x="860.5" y="600" width="267.75" height="88" fill="#f4faf8" stroke="#81a8a3" stroke-width="1.5"/>
+<text x="994.375" y="643" font-size="24" font-weight="650" class="" style="text-anchor:middle">融合算子</text>
+<text x="994.375" y="671" font-size="19" font-weight="400" class="muted" style="text-anchor:middle">RoPE · 归一化 · SwiGLU</text>
+</g>
+<g id="collective"><title>native.py:33  ·  模型通过 torch.distributed 执行集合通信，部分 AllReduce 直接调用 HCCL。</title>
+<rect x="1140.25" y="600" width="267.75" height="88" fill="#f4faf8" stroke="#81a8a3" stroke-width="1.5"/>
+<text x="1274.125" y="643" font-size="24" font-weight="650" class="" style="text-anchor:middle">张量并行通信</text>
+<text x="1274.125" y="671" font-size="19" font-weight="400" class="muted" style="text-anchor:middle">AllReduce · AllGather</text>
+</g>
+</g>
+<path d="M32 711 L644 711" stroke="#9aadb9" stroke-width="1.4" stroke-dasharray="7 5"/>
+<path d="M796 711 L1408 711" stroke="#9aadb9" stroke-width="1.4" stroke-dasharray="7 5"/>
+<text x="720" y="717" font-size="18" font-weight="500" class="muted" style="text-anchor:middle">底层运行环境</text>
+<g id="environment">
+<g id="base-scope">
+<rect x="32" y="734" width="60" height="176" fill="#435e73" stroke="none" stroke-width="1.5"/>
+<text x="62" y="783.5" font-size="24" font-weight="650" class="white" style="text-anchor:middle">基</text>
+<text x="62" y="814.5" font-size="24" font-weight="650" class="white" style="text-anchor:middle">础</text>
+<text x="62" y="845.5" font-size="24" font-weight="650" class="white" style="text-anchor:middle">软</text>
+<text x="62" y="876.5" font-size="24" font-weight="650" class="white" style="text-anchor:middle">件</text>
+</g>
+<g id="tensor-layer">
+<rect x="104" y="734" width="185" height="82" fill="#e5edf2" stroke="#93a7b5" stroke-width="1.5"/>
+<text x="196.5" y="783" font-size="25" font-weight="700" class="" style="text-anchor:middle">框架与算子库</text>
+</g>
+<g id="torch"><title>model.py:5  ·  模型执行使用 torch 和 torch.distributed 的张量运算与分布式通信接口。</title>
+<rect x="301" y="734" width="267.75" height="82" fill="#f5f7f9" stroke="#93a7b5" stroke-width="1.5"/>
+<text x="434.875" y="774" font-size="24" font-weight="650" class="" style="text-anchor:middle">PyTorch</text>
+<text x="434.875" y="802" font-size="19" font-weight="400" class="muted" style="text-anchor:middle">张量与分布式计算</text>
+</g>
+<g id="torch-npu"><title>graph.py:20  ·  torch_npu 提供设备接口、NPU 算子与图捕获回放能力。</title>
+<rect x="580.75" y="734" width="267.75" height="82" fill="#f5f7f9" stroke="#93a7b5" stroke-width="1.5"/>
+<text x="714.625" y="774" font-size="24" font-weight="650" class="" style="text-anchor:middle">torch_npu</text>
+<text x="714.625" y="802" font-size="19" font-weight="400" class="muted" style="text-anchor:middle">昇腾后端与图执行</text>
+</g>
+<g id="triton"><title>kernels.py:4  ·  kernels.py 使用 Triton 及其昇腾扩展编写设备算子。</title>
+<rect x="860.5" y="734" width="267.75" height="82" fill="#f5f7f9" stroke="#93a7b5" stroke-width="1.5"/>
+<text x="994.375" y="774" font-size="24" font-weight="650" class="" style="text-anchor:middle">Triton Ascend</text>
+<text x="994.375" y="802" font-size="19" font-weight="400" class="muted" style="text-anchor:middle">自定义算子编译</text>
+</g>
+<g id="fla"><title>model.py:9  ·  模型从 fla_npu.ops.ascendc 导入预填充线性注意力所需算子。</title>
+<rect x="1140.25" y="734" width="267.75" height="82" fill="#f5f7f9" stroke="#93a7b5" stroke-width="1.5"/>
+<text x="1274.125" y="774" font-size="24" font-weight="650" class="" style="text-anchor:middle">FLA NPU</text>
+<text x="1274.125" y="802" font-size="19" font-weight="400" class="muted" style="text-anchor:middle">线性注意力算子库</text>
+</g>
+<g id="ascend-layer">
+<rect x="104" y="828" width="185" height="82" fill="#e5edf2" stroke="#93a7b5" stroke-width="1.5"/>
+<text x="196.5" y="877" font-size="25" font-weight="700" class="" style="text-anchor:middle">昇腾软件栈</text>
+</g>
+<g id="cann"><title>final/package/THIRD_PARTY.md:10  ·  现场采用 CANN 9.3.0.P257，包含 Runtime、神经网络与 Transformer 算子库和 HCCL 集合通信。</title>
+<rect x="301" y="828" width="839" height="82" fill="#e7eef4" stroke="#8197ab" stroke-width="1.5"/>
+<text x="408" y="877" font-size="25" font-weight="700" class="" style="text-anchor:middle">CANN 9.3</text>
+<path d="M513 845 L513 893" stroke="#9cb0bc" stroke-width="1.35" />
+<text x="631" y="877" font-size="22" font-weight="600" class="" style="text-anchor:middle">Runtime</text>
+<path d="M747 845 L747 893" stroke="#9cb0bc" stroke-width="1.35" />
+<text x="839" y="877" font-size="22" font-weight="600" class="" style="text-anchor:middle">算子库</text>
+<path d="M931 845 L931 893" stroke="#9cb0bc" stroke-width="1.35" />
+<text x="1034" y="877" font-size="22" font-weight="600" class="" style="text-anchor:middle">HCCL</text>
+</g>
+<g id="driver"><title>final/package/THIRD_PARTY.md:8  ·  驱动与固件由宿主机提供，部署脚本以只读方式挂载。</title>
+<rect x="1152" y="828" width="256" height="82" fill="#f5f7f9" stroke="#93a7b5" stroke-width="1.5"/>
+<text x="1280" y="868" font-size="23" font-weight="650" class="" style="text-anchor:middle">驱动与固件</text>
+<text x="1280" y="896" font-size="18" font-weight="400" class="muted" style="text-anchor:middle">26.1.1 · 9.0.0.9.220</text>
+</g>
+</g>
+<g id="equipment">
+<rect x="32" y="923" width="257" height="81" fill="#1c4264" stroke="none" stroke-width="1.5"/>
+<text x="160.5" y="972" font-size="25" font-weight="700" class="white" style="text-anchor:middle">硬件层</text>
+<g id="host-machine"><title>final/evidence/inventory.json:566  ·  实验主机采用 Kunpeng 920，运行主进程和四个工作进程。</title>
+<rect x="301" y="923" width="338" height="81" fill="#e6edf4" stroke="#819eb4" stroke-width="1.5"/>
+<text x="470" y="962.5" font-size="24" font-weight="650" class="" style="text-anchor:middle">鲲鹏 920</text>
+<text x="470" y="990.5" font-size="18" font-weight="400" class="muted" style="text-anchor:middle">主机 CPU 与内存</text>
+</g>
+<g id="npu-device"><title>runtime.py:79  ·  每个工作进程独占一张 910B4，四卡共同承载一个 TP4 模型实例。</title>
+<rect x="651" y="923" width="757" height="81" fill="#e6edf4" stroke="#819eb4" stroke-width="1.5"/>
+<text x="858" y="972" font-size="26" font-weight="700" class="" style="text-anchor:middle">Ascend 910B4 × 4</text>
+<rect x="1050" y="941" width="73" height="45" fill="#fff" stroke="#728fa9" stroke-width="1.35"/>
+<text x="1086.5" y="970" font-size="19" font-weight="600" class="" style="text-anchor:middle">NPU 0</text>
+<rect x="1133" y="941" width="73" height="45" fill="#fff" stroke="#728fa9" stroke-width="1.35"/>
+<text x="1169.5" y="970" font-size="19" font-weight="600" class="" style="text-anchor:middle">NPU 1</text>
+<rect x="1216" y="941" width="73" height="45" fill="#fff" stroke="#728fa9" stroke-width="1.35"/>
+<text x="1252.5" y="970" font-size="19" font-weight="600" class="" style="text-anchor:middle">NPU 2</text>
+<rect x="1299" y="941" width="73" height="45" fill="#fff" stroke="#728fa9" stroke-width="1.35"/>
+<text x="1335.5" y="970" font-size="19" font-weight="600" class="" style="text-anchor:middle">NPU 3</text>
+</g>
+</g>
+</svg>
