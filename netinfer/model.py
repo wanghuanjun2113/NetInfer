@@ -17,6 +17,7 @@ from fla_npu.ops.ascendc import (
 
 from . import PAGE, TP, VOCAB, kernels
 from .native import reduce
+from .scheduler import Step
 from .state import Batch, State, half_batches, verify
 from .weights import Delta, Layer, Matrix
 
@@ -332,9 +333,10 @@ def align_rows(x):
     return F.pad(x, (0, 0, 0, padding)) if padding else x
 
 
-def pipeline(s, batch, compact=False):
+def pipeline(s, batch, compact=False, *, halves=None):
     """Data flow per half: TP GEMM -> RS -> local residual/quant -> AG -> next TP GEMM."""
-    halves = batch.halves or half_batches(s, batch)
+    if halves is None:
+        halves = batch.halves or half_batches(s, batch)
     layers = s.weights.layers
     mm = s.prefill_mm or matmul
     items = []
@@ -382,6 +384,16 @@ def pipeline(s, batch, compact=False):
     return torch.cat([wait_exchange(item)[0][0][:len(b.ids)] for item, b in zip(items, halves, strict=True)])
 
 
+def split_pair(b):
+    # Stay within the measured range for two equally loaded, already SP-aligned rows.
+    if not b.cold or len(b.rows) != 2:
+        return False
+    left, right = b.lengths
+    n = left + right
+    return (min(left, right) >= 20 * PAGE and abs(left - right) <= 2 * PAGE
+            and n < 6144 and n % TP == 0 and n % (2 * PAGE) != 0)
+
+
 def forward(s: State, b: Batch):
     # Defer extra proposals until the accepted context length is known to the next step.
     # This lets one graph cover every per-request rejection pattern without a host sync.
@@ -400,6 +412,10 @@ def forward(s: State, b: Batch):
             hidden, parts = pipeline(s, b, compact=True)
         else:
             hidden = pipeline(s, b)
+    elif b.prefill and split_pair(b):
+        # Keep b.halves unset. The compact draft path assumes equal rank segments.
+        pair = tuple(Batch(s, Step(True, (r,))) for r in b.rows)
+        hidden = pipeline(s, b, halves=pair)
     else:
         sp = b.prefill and n >= 2048 and n % TP == 0
         x, residual = embed(s, b.ids, sp), None

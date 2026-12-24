@@ -12,7 +12,7 @@ import torch_npu as npu
 
 from netinfer.graph import DecodeGraph, PromptGraph, Runner
 from netinfer.kernels import apply_gate, norm_gate, prepare_gdn, qkv, rescale, swiglu
-from netinfer.model import delta, full, linear
+from netinfer.model import delta, full, linear, split_pair
 from netinfer.scheduler import Row, Step
 from netinfer.state import Batch, State, decode_input, half_batches
 from netinfer.weights import Delta, Full, Matrix, pair_channels
@@ -27,6 +27,22 @@ class TestDevice(unittest.TestCase):
         torch.manual_seed(42)
         cls.s = State(0, SimpleNamespace(embedding=torch.zeros(1).npu()), pages=32, drafts=1)
         cls.s.table[:, 0] = cls.s.scratch
+
+    def test_split_pair_selection(self):
+        def match(*lengths, cold=True):
+            return split_pair(SimpleNamespace(cold=cold, rows=lengths, lengths=lengths))
+
+        self.assertTrue(match(2560, 2564))
+        self.assertTrue(match(3013, 3087))
+        self.assertTrue(match(3087, 3013))
+        self.assertFalse(match(3013, 3087, cold=False))
+        self.assertFalse(match(3100))
+        self.assertFalse(match(2048, 2048, 2048))
+        self.assertFalse(match(2559, 2565))
+        self.assertFalse(match(2560, 2820))
+        self.assertFalse(match(2793, 2861))
+        self.assertFalse(match(2688, 2688))
+        self.assertFalse(match(3100, 3100))
 
     def test_linear(self):
         w = torch.randint(-120, 121, (5120, 4128), dtype=torch.int8)
