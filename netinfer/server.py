@@ -56,6 +56,8 @@ class Service:
                 continue
             outputs = await asyncio.to_thread(self.pool.step, step)
             if not step.prefill:
+                first = {scheduler.active[row.slot].id for row in step.rows
+                         if not scheduler.active[row.slot].generated}
                 self.steps += len(step.rows)
                 for pos in range(step.width - 1):
                     self.proposed[pos] += len(step.rows)
@@ -64,7 +66,7 @@ class Service:
                         self.accepted[pos] += 1
             for rid, ids, reason in scheduler.commit(step, outputs):
                 if not step.prefill:
-                    self.delivered += len(ids)
+                    self.delivered += len(ids) - (rid in first)
                 if rid in self.queues:
                     self.queues[rid].put_nowait((ids, reason))
 

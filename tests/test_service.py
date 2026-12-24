@@ -86,6 +86,14 @@ class TestEndpoints(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(resp.status, 400)
         self.assertFalse(self.service.queues)
 
+    async def test_seed_batch_excludes_first_token_from_decode_counter(self):
+        self.service.scheduler.chunk = 8192
+        response = await self.client.post("/v1/completions", json={
+            "prompt": [1] * 2049, "max_tokens": 3, "return_token_ids": True})
+        self.assertEqual((await response.json())["choices"][0]["token_ids"], [2, 3, 2])
+        self.assertEqual(self.service.delivered, 2)
+        self.assertEqual(self.service.steps, 2)
+
     async def test_partial_final_group_metrics(self):
         # Verify two full draft groups. Clip the last group at the output budget.
         self.service.scheduler.drafts = 3

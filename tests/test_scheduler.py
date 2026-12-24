@@ -6,6 +6,40 @@ from netinfer.scheduler import Request, Scheduler
 
 
 class TestScheduler(unittest.TestCase):
+    def test_prompt_seed_shares_decode_with_active_request(self):
+        s = Scheduler(256, 8192, drafts=6, adaptive=True)
+        live = Request(10, [3] * 2048, 8)
+        tail = Request(11, [2] * 4096 + [7], 4)
+        for req in (live, tail):
+            s.submit(req)
+        first = s.schedule()
+        self.assertEqual([len(row.ids) for row in first.rows], [2048, 4096])
+        self.assertEqual(first.rows[1].next_id, 7)
+        self.assertEqual(list(s.commit(first, [[22], [90]])), [(10, [22], None)])
+        step = s.schedule()
+        self.assertFalse(step.prefill)
+        self.assertEqual([(r.start, r.ids) for r in step.rows], [(2048, [22]), (4096, [7])])
+        list(s.commit(step, [[21], [31, 32]]))
+        self.assertEqual(tail.done, 4098)
+        self.assertEqual(tail.generated, [31, 32])
+        s.cancel(live.id)
+        follow = s.schedule()
+        self.assertEqual(follow.rows[0].ids, [32])
+        self.assertEqual(follow.rows[0].accepted, 2)
+        self.assertEqual(list(s.commit(follow, [[EOS[0], 77]])), [(11, [EOS[0]], "stop")])
+        self.assertEqual(len(s.free), 256)
+
+    def test_prompt_seed_natural_chunk_and_limit(self):
+        for n in (2049, 3073, 8193, 16385):
+            s = Scheduler(256, 8192, drafts=3)
+            s.submit(Request(0, [3] * (n-1) + [7], 1))
+            while (step := s.schedule()).prefill:
+                self.assertIsNotNone(step.rows[0].next_id)
+                self.assertEqual(list(s.commit(step, [[0]])), [])
+            self.assertEqual((step.rows[0].start, step.rows[0].ids), (n-1, [7]))
+            self.assertEqual(list(s.commit(step, [[1, 2, 3]])), [(0, [1], "length")])
+            self.assertEqual(len(s.free), 256)
+
     def test_draft_depth_uses_history_and_resets_on_slot_reuse(self):
         s = Scheduler(8, 2048, 6, adaptive=True)
         s.submit(Request(9, [4], 128))

@@ -89,20 +89,27 @@ class Scheduler:
             r.pages = tuple(self.free.pop() for _ in range(size))
             self.active[r.slot] = r
 
-        prefill = [r for r in self.active.values() if not r.generated]
-        decode = [r for r in self.active.values() if r.generated]
+        prefill, decode = [], []
+        for r in self.active.values():
+            # A previous chunk used next_id to prepare MTP for this last input.
+            tail = self.drafts and r.done >= 2048 and r.done + 1 == len(r.prompt)
+            (decode if r.generated or tail else prefill).append(r)
         if decode and (self.decode_due or not prefill):
             self.decode_due = False
             width = self.drafts + 1
             if self.adaptive and sum(r.third_hit for r in decode) <= 0.5 * len(decode):
                 width = 4
-            return Step(False, tuple(Row(r.slot, r.done, [r.generated[-1]], accepted=r.accepted)
+            return Step(False, tuple(Row(r.slot, r.done, [(r.generated or r.prompt)[-1]], accepted=r.accepted)
                                      for r in decode), width)
         if not prefill:
             return None
         left, rows = self.chunk, []
         for r in prefill:
             end = min(r.done + left, len(r.prompt))
+            # Keep an aligned first chunk on the prompt graph. A one-token
+            # remainder fits in the seed position of the next decode batch.
+            if self.drafts and not r.done and end == len(r.prompt) and 2048 < end <= 8192 and end % 1024 == 1:
+                end -= 1
             rows.append(Row(r.slot, r.done, r.prompt[r.done:end], r.pages if not r.done else (),
                             r.prompt[end] if end < len(r.prompt) else None))
             left -= end - r.done
