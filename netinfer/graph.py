@@ -193,7 +193,9 @@ class Runner:
                     for count in range(1, 8192 // length + 1):
                         self.prompt[length, 0, count] = prompt(length, count=count)
                 # Count zero denotes a single cold row with a variable final segment.
-                for length in range(3072, 8193, 1024):
+                # Bound extra rows to 20% on short prompts. Both pipeline halves
+                # must still be multiples of the native 128-row projection tile.
+                for length in (2304, 2560, 3072, 3584, 4096, 4608, 5120, 6144, 7168, 8192):
                     self.prompt[length, 0, 0] = prompt(length, padded=True)
                 for offset in range(8192, CONTEXT, 8192):
                     self.prompt[8192, offset, 1] = prompt(8192, offset)
@@ -208,7 +210,8 @@ class Runner:
             return None
         graph = self.prompt.get((length, start, len(rows)))
         if graph is None and len(rows) == 1 and start == 0 and 2048 < length <= 8192:
-            return self.prompt[(length + 1023) // 1024 * 1024, 0, 0]
+            size = min(n for n, _, count in self.prompt if count == 0 and n >= length)
+            return self.prompt[size, 0, 0]
         return graph
 
     def __call__(self, step):
