@@ -92,10 +92,13 @@ def load(path: Path, rank: int, drafts: int, *, pair_gate=False) -> Weights:
 
     index = json.loads((path / "quant_model_weights.safetensors.index.json").read_bytes())["weight_map"]
     with ExitStack() as stack:
-        files = {f: stack.enter_context(safe_open(path / f, framework="pt")) for f in set(index.values())}
+        files = {}
 
         def get(key):
-            return files[index[key]].get_tensor(key)
+            name = index[key]
+            if name not in files:
+                files[name] = stack.enter_context(safe_open(path / name, framework="pt"))
+            return files[name].get_tensor(key)
 
         def norm(key):
             return (1 + get(key + ".weight")).npu()
@@ -147,7 +150,13 @@ def load(path: Path, rank: int, drafts: int, *, pair_gate=False) -> Weights:
 
         root = "model.language_model."
         emb = shard(get(root + "embed_tokens.weight"), rank).npu()
-        layers = tuple(layer(f"{root}layers.{i}.", i % 4 == 3, pair_gate) for i in range(64))
+        layers = []
+        for i in range(64):
+            layers.append(layer(f"{root}layers.{i}.", i % 4 == 3, pair_gate))
+            # Finished layers own NPU tensors. Drop their host mappings before the next group.
+            if (i + 1) % 8 == 0:
+                stack.close()
+                files.clear()
         head = shard(get("lm_head.weight"), rank).npu()
         mtp = None
         if drafts:
@@ -159,4 +168,4 @@ def load(path: Path, rank: int, drafts: int, *, pair_gate=False) -> Weights:
                         linear("mtp.fc"), layer("mtp.layers.0.", True), norm("mtp.norm"), draft_head,
                         linear("mtp.fc", replicate=True),
                         linear(attn + "k_proj", attn + "v_proj", replicate=True))
-        return Weights(emb, layers, norm(root + "norm"), torch_npu.npu_format_cast(head, 29), mtp)
+        return Weights(emb, tuple(layers), norm(root + "norm"), torch_npu.npu_format_cast(head, 29), mtp)
